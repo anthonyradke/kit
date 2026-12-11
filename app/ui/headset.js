@@ -30,7 +30,8 @@ const MIC_FLOOR_DB = -60; // the bottom of the mic strip
 const MIC_SILENT = 0.001; // a sample that never gets this loud has no sound in it
 
 let H = null; // backend state: { config, headset, audio, configPath }
-const hv = { band: 0, log: null };
+const hv = { band: 0, log: null, compare: "" };
+const eqHistory = editHistory();
 let installing = false;
 // Why the last install or removal failed, shown on the Mic page until the next try.
 let apoError = null;
@@ -40,6 +41,7 @@ let eqError = null; // the same for kit's EQ, on the Sound page
 // designed at 96 kHz, the way Sonar runs them.
 const eqRate = 2 * SAMPLE_RATE;
 let drag = null; // { i, rect } while a graph node is dragged
+let toneSlider = null;
 let graphSize = { w: 0, h: 0 };
 // The Mic page's test, pushed by mic_test.rs: { mode, position, live, sample, error }.
 let Mt = { mode: "idle", position: 0, live: [], sample: null, error: null };
@@ -49,6 +51,20 @@ const hcfg = () => H.config;
 const preset = () => hcfg().presets.find((p) => p.id === hcfg().active) || hcfg().presets[0];
 const band = () => preset().bands[hv.band];
 const toneOf = (p) => p.tone || { bass: 0, voice: 0, treble: 0 };
+const eqValues = (p) => ({ bands: p.bands, tone: toneOf(p) });
+const comparison = () => hcfg().presets.find((p) => p.id === hv.compare && p.id !== hcfg().active);
+const rememberEq = (group) => eqHistory.before(preset().id, eqValues(preset()), group);
+
+function restoreEq(redo) {
+  if (drag) return;
+  const p = preset();
+  const previous = eqHistory.take(p.id, eqValues(p), redo);
+  if (!previous) return;
+  cancelPreview();
+  Object.assign(p, previous);
+  headsetSaver.save(0);
+  render();
+}
 const TONE_MAX = 12; // Sonar's slider range; TONE_MAX in config.rs
 const num = (v, fallback) => (Number.isFinite(Number(v)) && String(v).trim() !== "" ? Number(v) : fallback);
 const roundGain = (g) => Math.round(clamp(g, -GAIN_MAX, GAIN_MAX) * 2) / 2;
@@ -201,7 +217,7 @@ function graphSvg(p) {
   const { L, R, T, B } = GRAPH;
   const lf0 = Math.log10(F_MIN), lf1 = Math.log10(F_MAX);
   const x = (f) => L + ((Math.log10(f) - lf0) / (lf1 - lf0)) * (W - L - R);
-  const y = (db) => T + ((DB_RANGE - clamp(db, -DB_RANGE - 1, DB_RANGE + 1)) / (2 * DB_RANGE)) * (Ht - T - B);
+  const y = (db) => T + ((DB_RANGE - clamp(db, -DB_RANGE, DB_RANGE)) / (2 * DB_RANGE)) * (Ht - T - B);
   const active = p.bands.map((b, i) => ({ b, i })).filter((e) => e.b.enabled);
   const heard = heardBands(p).map(coeffs);
   const N = 220;
@@ -224,7 +240,15 @@ function graphSvg(p) {
 
   const sel = p.bands[hv.band];
   let selCurve = "";
-  if (sel.enabled) {
+  const reference = comparison();
+  if (reference) {
+    const filters = heardBands(reference).map(coeffs);
+    const path = freqs.map((f, k) => {
+      const db = filters.reduce((s, c) => s + bandDb(c, f), 0);
+      return `${k ? "L" : "M"}${x(f).toFixed(1)},${y(db).toFixed(1)}`;
+    }).join("");
+    selCurve = `<path class="eq-reference" d="${path}"/>`;
+  } else if (sel.enabled) {
     const c = coeffs(sel);
     selCurve = `<path class="eq-band-curve" d="${freqs.map((f, k) => `${k ? "L" : "M"}${x(f).toFixed(1)},${y(bandDb(c, f)).toFixed(1)}`).join("")}"/>`;
   }
@@ -244,8 +268,46 @@ function graphSvg(p) {
     ${selCurve}
     <path class="eq-curve" d="${line}"/>
     ${nodes}
+    <g class="eq-probe" visibility="hidden"><line y1="${T}" y2="${Ht - B}"/><circle r="4"/></g>
   </svg>`;
 }
+
+function graphTools(p) {
+  const options = hcfg().presets.filter((other) => other.id !== p.id).map((other) =>
+    `<option value="${esc(other.id)}" ${other.id === hv.compare ? "selected" : ""}>${esc(other.name || "Untitled")}</option>`);
+  return `<div class="graph-tools">
+    ${eqHistory.buttons(p.id, "eq")}
+    <span id="eq-position">${comparison() ? "Dashed line shows reference" : "Frequency response"}</span>
+    <select aria-label="Compare EQ curves" data-field="compare" title="Overlay another curve without switching presets" ${options.length ? "" : "disabled"}>
+      <option value="" ${comparison() ? "" : "selected"}>Compare with…</option>${options.join("")}
+    </select>
+  </div>`;
+}
+
+function probeCurve(e) {
+  const svg = e.target.closest(".eq-svg");
+  if (!svg || drag) return;
+  const rect = svg.getBoundingClientRect();
+  const { freq } = graphToValues(e.clientX, e.clientY, rect);
+  const response = (p) => heardBands(p).reduce((s, b) => s + bandDb(coeffs(b), freq), 0);
+  const db = response(preset());
+  const { L, R, T, B } = GRAPH;
+  const x = clamp(e.clientX - rect.left, L, rect.width - R);
+  const y = T + (rect.height - T - B) * (1 - clamp(db / DB_RANGE, -1, 1)) / 2;
+  const probe = svg.querySelector(".eq-probe");
+  probe.setAttribute("transform", `translate(${x} 0)`);
+  probe.setAttribute("visibility", "visible");
+  probe.querySelector("circle").setAttribute("cy", y);
+  const ref = comparison();
+  $("#eq-position").textContent = `${freq} Hz   ${fmtGain(db)} dB${ref ? `   /   ${fmtGain(response(ref))} dB` : ""}`;
+}
+
+document.addEventListener("pointerout", (e) => {
+  const svg = e.target.closest(".eq-svg");
+  if (!svg || svg.contains(e.relatedTarget) || drag) return;
+  svg.querySelector(".eq-probe").setAttribute("visibility", "hidden");
+  $("#eq-position").textContent = comparison() ? "Dashed line shows reference" : "Frequency response";
+});
 
 function bandPlate(p) {
   const cells = p.bands.map((b, i) => {
@@ -253,7 +315,7 @@ function bandPlate(p) {
     const detail = !b.enabled ? "Off" : hasGain(b) ? `${fmtGain(b.gain)}<small> dB</small>` : `Q ${b.q}`;
     return {
       span: 1,
-      html: (end) => `<button class="${cls} ${end}" data-act="band" data-i="${i}" aria-label="Band ${i + 1}">
+      html: (end) => `<button class="${cls} ${end}" data-act="band" data-i="${i}" aria-pressed="${i === hv.band}" aria-label="Band ${i + 1}, ${b.freq} Hz, ${b.enabled ? filterInfo(b.filter)[1] : "off"}">
         <div class="cap">${i + 1} · <span class="btype">${filterInfo(b.filter)[2]}</span></div>
         <div class="val">${fmtFreq(b.freq)}</div><div class="bsub">${detail}</div></button>`,
     };
@@ -267,9 +329,10 @@ function soundPage() {
   const h = H.headset;
   const deleting = confirmDelete === p.id;
   const lastPreset = hcfg().presets.length < 2;
+  const eq = eqHealth();
   const used = p.bands.filter((x) => x.enabled).length;
   const tone = toneOf(p);
-  const toneRows = TONE.map(([k, label, freq]) => `<div class="tone-row">
+  const toneRows = TONE.map(([k, label, freq]) => `<div class="tone-row" data-key="tone-${k}-${esc(p.id)}">
             <div class="sec-head"><span class="sec-title">${label}<small>${fmtFreq(freq)} Hz</small></span><span class="rval" id="v-tone-${k}">${fmtTone(tone[k])}</span></div>
             ${slider(`tone-${k}`, tone[k], TONE_MAX, false, label, -TONE_MAX, 0.1)}
           </div>`).join("");
@@ -280,14 +343,16 @@ function soundPage() {
       <section class="canvas">
         ${sonarNotice()}
         <div class="canvas-head">
-          <input class="pname" data-field="preset-name" value="${esc(p.name)}" spellcheck="false" maxlength="40" aria-label="Preset name" />
+          <input class="pname" data-key="${esc(p.id)}" data-field="preset-name" value="${esc(p.name)}" spellcheck="false" maxlength="40" aria-label="Preset name" />
           <div class="pactions">
-            ${H.audio.eqApoInstalled ? `<span class="live-mark" title="kit's EQ runs on the headset's output inside Windows">In kit</span>` : `<span class="off-mark" title="Install kit's EQ below">Not playing</span>`}
+            ${!H.audio.eqApoInstalled ? `<span class="off-mark" title="Install kit's EQ below">Not playing</span>` :
+              `<span class="${MARK[eq.level]}" title="${esc(eq.text)}">${eq.level === "bad" ? "Check EQ" : eq.level === "live" ? "In kit" : "Standby"}</span>`}
             <button class="tbtn" data-act="preset-duplicate">${icons.copy}Duplicate</button>
             <button class="tbtn ${deleting ? "confirm" : "danger"}" data-act="preset-delete" ${lastPreset ? "disabled" : ""}>${icons.trash}${deleting ? "Confirm delete" : "Delete"}</button>
           </div>
         </div>
         ${plate([statusCellH("status"), battery("bat", h.connected ? h.battery : null, h.charging), cell("bands", "Bands in use", `${used}<small>of 10</small>`), defaultCell("default")])}
+        ${graphTools(p)}
         <div class="eq-wrap" id="eq-wrap">${graphSvg(p)}</div>
         ${bandPlate(p)}
       </section>
@@ -300,20 +365,19 @@ function soundPage() {
           <div class="choices" role="radiogroup" aria-label="Filter type">${filterOpts}</div>
         </section>
         <section class="sec">
-          <div class="fieldrow">
+          <div class="fieldrow" data-key="band-${esc(p.id)}-${hv.band}">
             <label><span class="cap">Frequency (Hz)</span><input class="field" type="number" data-field="band-freq" value="${b.freq}" min="${F_MIN}" max="${F_MAX}" /></label>
             <label><span class="cap">Gain (dB)</span><input class="field" type="number" step="0.5" data-field="band-gain" value="${b.gain}" ${hasGain(b) ? "" : "disabled"} /></label>
             <label><span class="cap">Width (Q)</span><input class="field" type="number" step="0.1" data-field="band-q" value="${b.q}" /></label>
           </div>
-          <p class="hint">Drag a point on the curve to move it. Scroll over the graph to widen or narrow the selected band. Double-click empty space to turn on a free band there.</p>
+          <p class="hint">Drag a point to move it. Scroll to adjust its width. Double-click the graph to add a band.</p>
+          <button class="tbtn flatten" data-act="band-reset">${icons.reset}Flatten band ${hv.band + 1}</button>
         </section>
         <section class="sec">
           ${toneRows}
-          <p class="hint">Sonar's Bass, Voice and Treble sliders, as measured: a peak at 80 Hz, 2 kHz and 8 kHz on top of this preset's bands.</p>
         </section>
         ${eqEngineSection(p)}
         <section class="sec">
-          <button class="tbtn" data-act="band-reset">${icons.reset}Flatten band ${hv.band + 1}</button>
           <p class="hint">kit's EQ runs inside Windows on the headset's output, after every app is mixed, so it applies to everything you hear, even when kit isn't running. The headset's own EQ is kept flat.</p>
         </section>
       </aside>
@@ -362,7 +426,10 @@ function eqEngineSection(p) {
 let resizeObserver = null;
 function watchGraph() {
   const wrap = $("#eq-wrap");
-  if (!wrap) return;
+  if (!wrap) {
+    resizeObserver?.disconnect();
+    return;
+  }
   const r = wrap.getBoundingClientRect();
   if (Math.round(r.width) !== graphSize.w || Math.round(r.height) !== graphSize.h) {
     graphSize = { w: Math.round(r.width), h: Math.round(r.height) };
@@ -594,13 +661,14 @@ function headsetDevicePage() {
 
 async function activatePreset(id) {
   // Send pending edits first, or the state that comes back would drop them.
-  await headsetSaver.flush();
-  H = await invoke("activate_preset", { id });
+  if (!(await headsetSaver.flush())) return;
+  cancelPreview();
+  onHeadsetState(await invoke("activate_preset", { id }));
   render();
 }
 
 async function setApo(install) {
-  await headsetSaver.flush();
+  if (!(await headsetSaver.flush())) return;
   leaveMic(); // the audio service restarts
   installing = true;
   apoError = null;
@@ -618,7 +686,7 @@ async function setApo(install) {
 
 // Install, update or remove kit's EQ on the headset output.
 async function setEqApo(install) {
-  await headsetSaver.flush();
+  if (!(await headsetSaver.flush())) return;
   eqInstalling = true;
   eqError = null;
   render();
@@ -637,7 +705,7 @@ async function setEqApo(install) {
 // Pending edits go first, so a sample is labelled with the strength it was recorded at.
 async function setMicTest(mode) {
   micWanted = mode;
-  await headsetSaver.flush();
+  if (!(await headsetSaver.flush()) && mode !== "idle") return;
   if (micWanted === mode) invoke("set_mic_test", { mode });
 }
 
@@ -667,12 +735,15 @@ function onMicTest(payload) {
 
 // A band edit: update the headset live, save shortly after.
 function bandChanged(delay = 250) {
-  preview();
+  if (delay) preview();
+  else cancelPreview();
   headsetSaver.save(delay);
   render();
 }
 
 Object.assign(handlers, {
+  "eq-undo": () => restoreEq(false),
+  "eq-redo": () => restoreEq(true),
   preset(el) {
     if (el.dataset.id !== hcfg().active) activatePreset(el.dataset.id);
   },
@@ -701,6 +772,7 @@ Object.assign(handlers, {
     const p = preset();
     armDelete(p.id, async () => {
       const i = hcfg().presets.indexOf(p);
+      eqHistory.clear(p.id);
       hcfg().presets.splice(i, 1);
       const next = hcfg().presets[Math.max(0, i - 1)];
       headsetSaver.save(0);
@@ -714,11 +786,15 @@ Object.assign(handlers, {
   },
   filter(el) {
     const b = band();
+    if (b.filter === el.dataset.filter && b.enabled) return;
+    rememberEq();
     b.filter = el.dataset.filter;
     b.enabled = true;
     bandChanged(0);
   },
   "band-reset"() {
+    if (band().filter === "peaking" && !band().gain && band().q === 1.414) return;
+    rememberEq();
     Object.assign(band(), { filter: "peaking", gain: 0, q: 1.414 });
     bandChanged(0);
   },
@@ -789,12 +865,17 @@ for (const [k] of TONE) {
     const v = Number(el.value);
     el.style.setProperty("--p", `${((v + TONE_MAX) / (2 * TONE_MAX)) * 100}%`);
     const p = preset();
+    if (toneSlider !== el) {
+      rememberEq();
+      toneSlider = el;
+    }
     p.tone = { ...toneOf(p), [k]: v };
     $(`#v-tone-${k}`).innerHTML = fmtTone(v);
     $("#eq-wrap").innerHTML = graphSvg(p);
     preview();
   };
   changeFields[`tone-${k}`] = (el) => {
+    toneSlider = null;
     const p = preset();
     p.tone = { ...toneOf(p), [k]: Number(el.value) };
     cancelPreview();
@@ -804,19 +885,27 @@ for (const [k] of TONE) {
 }
 
 Object.assign(changeFields, {
+  compare(el) {
+    hv.compare = el.value;
+    render();
+  },
   "band-enabled"(el) {
+    rememberEq();
     band().enabled = el.checked;
     bandChanged(0);
   },
   "band-freq"(el) {
+    if (band().freq !== roundFreq(num(el.value, band().freq))) rememberEq();
     band().freq = roundFreq(num(el.value, band().freq));
     bandChanged(0);
   },
   "band-gain"(el) {
+    if (band().gain !== roundGain(num(el.value, band().gain))) rememberEq();
     band().gain = roundGain(num(el.value, band().gain));
     bandChanged(0);
   },
   "band-q"(el) {
+    if (band().q !== roundQ(num(el.value, band().q))) rememberEq();
     band().q = roundQ(num(el.value, band().q));
     bandChanged(0);
   },
@@ -847,7 +936,7 @@ document.addEventListener("pointerdown", (e) => {
   if (!node || e.button !== 0) return;
   e.preventDefault();
   hv.band = Number(node.dataset.node);
-  drag = { i: hv.band, rect: $(".eq-svg").getBoundingClientRect(), pointer: e.pointerId };
+  drag = { i: hv.band, rect: $(".eq-svg").getBoundingClientRect(), pointer: e.pointerId, changed: false };
   // Keep the pointer while dragging, so the release is seen even outside the window.
   try {
     document.documentElement.setPointerCapture(e.pointerId);
@@ -860,18 +949,24 @@ function endDrag() {
   try {
     document.documentElement.releasePointerCapture(drag.pointer);
   } catch {}
+  const changed = drag.changed;
   drag = null;
-  cancelPreview();
-  headsetSaver.save(0);
+  if (changed) {
+    cancelPreview();
+    headsetSaver.save(0);
+  }
   render();
 }
 
 document.addEventListener("pointermove", (e) => {
-  if (!drag) return;
+  if (!drag) return probeCurve(e);
   // The button came up without a pointerup reaching us (focus lost mid-drag).
   if (!(e.buttons & 1)) return endDrag();
   const b = preset().bands[drag.i];
   const v = graphToValues(e.clientX, e.clientY, drag.rect);
+  if (b.freq === v.freq && (!hasGain(b) || b.gain === v.gain)) return;
+  if (!drag.changed) rememberEq();
+  drag.changed = true;
   b.freq = v.freq;
   if (hasGain(b)) b.gain = v.gain;
   preview();
@@ -889,8 +984,11 @@ document.addEventListener(
     if (!e.target.closest(".eq-svg")) return;
     e.preventDefault();
     const b = band();
-    if (!b.enabled) return;
-    b.q = roundQ(b.q * (e.deltaY < 0 ? 1.12 : 1 / 1.12));
+    if (!b.enabled || drag) return;
+    const next = roundQ(b.q * (e.deltaY < 0 ? 1.12 : 1 / 1.12));
+    if (next === b.q) return;
+    rememberEq(`width-${hv.band}`);
+    b.q = next;
     bandChanged(400);
   },
   { passive: false },
@@ -905,13 +1003,23 @@ document.addEventListener("dblclick", (e) => {
     return;
   }
   const v = graphToValues(e.clientX, e.clientY, svg.getBoundingClientRect());
+  rememberEq();
   Object.assign(preset().bands[i], { enabled: true, filter: "peaking", freq: v.freq, gain: v.gain, q: 1 });
   hv.band = i;
   bandChanged(0);
 });
 
 function onHeadsetState(payload) {
-  if (headsetSaver.unsaved() || drag) {
+  if (payload.config.active !== hcfg().active) {
+    cancelPreview();
+    if (drag) endDrag();
+    if (toneSlider) {
+      toneSlider = null;
+      headsetSaver.save(0);
+    }
+    if (payload.config.active === hv.compare) hv.compare = hcfg().active;
+  }
+  if (headsetSaver.unsaved() || drag || toneSlider) {
     // Keep edits the backend doesn't have yet; take only what the tray changes
     // (preset, noise suppression), or the pending save would undo it.
     const config = { ...hcfg(), active: payload.config.active, mic: { ...hcfg().mic, denoise: payload.config.mic.denoise } };

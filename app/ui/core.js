@@ -18,8 +18,17 @@ const inputFields = {};
 const changeFields = {};
 
 const icons = {
-  home: '<svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7M6 9.5V20h12V9.5"/></svg>',
-  gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M21.5 12h-3M5.5 12h-3M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1M18.7 18.7l-2.1-2.1M7.4 7.4L5.3 5.3"/></svg>',
+  home: '<svg viewBox="0 0 24 24"><path d="M3 10 12 3l9 7v9a2 2 0 0 1-2 2h-5v-7h-4v7H5a2 2 0 0 1-2-2z"/></svg>',
+  gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.25"/><path d="m9.8 2-.6 2.5-2 .9L5 4.2 2.6 8.3l1.9 1.9v3.6l-1.9 1.9L5 19.8l2.2-1.2 2 .9.6 2.5h4.4l.6-2.5 2-.9 2.2 1.2 2.4-4.1-1.9-1.9v-3.6l1.9-1.9L19 4.2l-2.2 1.2-2-.9-.6-2.5z"/></svg>',
+  layers: '<svg viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>',
+  headset: '<svg viewBox="0 0 24 24"><path d="M3 16v-4a9 9 0 0 1 18 0v4M4 13h3v7H5a2 2 0 0 1-2-2v-3a2 2 0 0 1 1-2zm16 0h-3v7h2a2 2 0 0 0 2-2v-3a2 2 0 0 0-1-2z"/></svg>',
+  mic: '<svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4M9 22h6"/></svg>',
+  equalizer: '<svg viewBox="0 0 24 24"><path d="M3 10v4M7.5 5v14M12 8v8M16.5 3v18M21 10v4"/></svg>',
+  bolt: '<svg viewBox="0 0 24 24"><path d="m14 2-10 12h7l-1 8 10-12h-7z"/></svg>',
+  chevron: '<svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>',
+  next: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
+  undo: '<svg viewBox="0 0 24 24"><path d="m8 4-5 5 5 5M3 9h12a5.5 5.5 0 0 1 0 11h-3"/></svg>',
+  redo: '<svg viewBox="0 0 24 24"><path d="m16 4 5 5-5 5M21 9H9a5.5 5.5 0 0 0 0 11h3"/></svg>',
   up: '<svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>',
   down: '<svg viewBox="0 0 24 24"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>',
   x: '<svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>',
@@ -67,10 +76,16 @@ function keyboardName(long = false) {
 // Rendering builds HTML strings, then patches the live DOM in place instead of
 // replacing it, so clicks don't flash the page and focus/hover survive.
 
+let patching = false;
 function morph(root, html) {
   const tpl = document.createElement("template");
   tpl.innerHTML = html;
-  patchChildren(root, tpl.content);
+  patching = true;
+  try {
+    patchChildren(root, tpl.content);
+  } finally {
+    patching = false;
+  }
 }
 
 function sameNode(a, b) {
@@ -98,10 +113,10 @@ function patchChildren(parent, next) {
 function patchAttrs(o, n) {
   for (const { name } of [...o.attributes]) if (!n.hasAttribute(name)) o.removeAttribute(name);
   for (const { name, value } of [...n.attributes]) if (o.getAttribute(name) !== value) o.setAttribute(name, value);
-  // Form state lives in properties, not attributes. Leave the focused field alone.
-  if (o.tagName === "INPUT" && o !== document.activeElement) {
+  // A tray action can change the focused switch or slider. Preserve typing only.
+  if (o.tagName === "INPUT") {
     if (o.type === "checkbox") o.checked = n.hasAttribute("checked");
-    else o.value = n.getAttribute("value") ?? "";
+    else if (o.type === "range" || o !== document.activeElement) o.value = n.getAttribute("value") ?? "";
   } else if (o.tagName === "OPTION") {
     o.selected = n.hasAttribute("selected");
   }
@@ -113,29 +128,82 @@ function patchAttrs(o, n) {
 
 function makeSaver(command, getConfig, onSaved) {
   let timer = null;
-  let inFlight = 0;
+  let inFlight = null;
+  let failed = false;
   const saver = {
     save(delay = 250) {
       clearTimeout(timer);
       timer = setTimeout(saver.flush, delay);
     },
-    unsaved: () => timer !== null || inFlight > 0,
+    unsaved: () => timer !== null || !!inFlight || failed,
     async flush() {
-      if (timer === null) return;
-      clearTimeout(timer);
-      timer = null;
-      inFlight++;
+      // Only one writer per device. A switch or export also waits for a write
+      // started by the timer, including any edits queued while it was running.
+      if (inFlight) return inFlight;
+      if (timer === null && !failed) return true;
+      const write = async () => {
+        do {
+          clearTimeout(timer);
+          timer = null;
+          try {
+            onSaved(await invoke(command, { config: getConfig() }));
+            failed = false;
+          } catch (err) {
+            failed = true;
+            toast(`Couldn't save: ${err}`);
+          }
+        } while (timer !== null);
+        return !failed;
+      };
+      inFlight = write();
       try {
-        onSaved(await invoke(command, { config: getConfig() }));
-      } catch (err) {
-        toast(`Couldn't save: ${err}`);
+        return await inFlight;
       } finally {
-        inFlight--;
+        inFlight = null;
+        render();
       }
-      render();
     },
   };
   return saver;
+}
+
+// Scope history to a single editable value. Never restore a whole device
+// configuration over a newer hotkey, tray switch or hardware report.
+function editHistory() {
+  const entries = new Map();
+  return {
+    before(id, value, group = "") {
+      const h = entries.get(id) || { past: [], future: [] };
+      const now = performance.now();
+      if (!group || h.group !== group || now - h.time > 600) {
+        h.past.push(structuredClone(value));
+        if (h.past.length > 40) h.past.shift();
+      }
+      h.future = [];
+      h.group = group;
+      h.time = now;
+      entries.set(id, h);
+    },
+    take(id, current, redo) {
+      const h = entries.get(id);
+      const source = redo ? h?.future : h?.past;
+      if (!source?.length) return;
+      h.group = "";
+      (redo ? h.past : h.future).push(structuredClone(current));
+      return source.pop();
+    },
+    clear(id) {
+      if (id === undefined) entries.clear();
+      else entries.delete(id);
+    },
+    buttons(id, scope) {
+      const h = entries.get(id);
+      return `<div class="history">
+        <button class="tbtn" data-act="${scope}-undo" aria-label="Undo" title="Undo (Ctrl+Z)" ${h?.past.length ? "" : "disabled"}>${icons.undo}</button>
+        <button class="tbtn" data-act="${scope}-redo" aria-label="Redo" title="Redo (Ctrl+Shift+Z)" ${h?.future.length ? "" : "disabled"}>${icons.redo}</button>
+      </div>`;
+    },
+  };
 }
 
 function toast(text, ms = 2600) {
@@ -217,7 +285,7 @@ function plate(cells, cols = 4, extra = "") {
 }
 
 const battery = (key, b, charging) =>
-  b == null ? cell(key, "Battery", "—", { cls: "dim" }) : cell(key, charging ? "Battery · charging" : "Battery", `${b}<small>%</small>`, { meter: b, low: b <= 15 });
+  b == null ? cell(key, "Battery", "—", { cls: "dim" }) : cell(key, charging ? "Battery · charging" : "Battery", `${b}<small>%</small>`, { meter: b, low: b <= 15 && !charging });
 
 // Signature: when the hardware reports a change, the changed plate cells flash
 // their new value in yellow. Local edits don't flash (they're already seen).

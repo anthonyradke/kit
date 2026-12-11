@@ -5,6 +5,7 @@ mod badge;
 mod diagnostics;
 mod headset;
 mod keyboard;
+mod loadout;
 mod logging;
 mod mouse;
 mod session;
@@ -122,11 +123,13 @@ fn main() {
             set_autostart,
             setup::app_config,
             setup::app_save,
+            loadout::activate_loadout,
             setup::detect_devices,
             setup::vendor_apps,
             mouse::mouse_state,
             mouse::mouse_save,
             mouse::activate_profile,
+            mouse::select_dpi_stage,
             mouse::test_macro,
             mouse::start_recording,
             mouse::stop_recording,

@@ -1,6 +1,6 @@
 ---
 name: kit
-description: One small desktop window for one mouse and one headset, read off their own rating plates.
+description: A desktop window for a mouse, keyboard and headset with a live rating plate for each device.
 colors:
   graphite-ground: "#141517"
   chrome-graphite: "#0f1012"
@@ -11,8 +11,8 @@ colors:
   hairline-3: "#4a4c51"
   label-ink: "#ece8df"
   label-ink-2: "#bdb9b0"
-  caption-ink: "#8f8c85"
-  faint-ink: "#66645f"
+  caption-ink: "#a29f98"
+  faint-ink: "#85847f"
   signal-green: "#4cc96f"
   safety-yellow: "#e8b931"
   fault-red: "#e5574e"
@@ -20,17 +20,17 @@ colors:
 typography:
   wordmark:
     fontFamily: "Archivo, system-ui, sans-serif"
-    fontSize: "18px"
+    fontSize: "21px"
     fontWeight: 800
-    letterSpacing: "-0.03em"
+    letterSpacing: "-0.04em"
     fontVariation: "\"wdth\" 112"
   display:
     fontFamily: "Archivo, system-ui, sans-serif"
-    fontSize: "27px"
-    fontWeight: 700
-    lineHeight: 1.1
-    letterSpacing: "-0.012em"
-    fontVariation: "\"wdth\" 88"
+    fontSize: "clamp(21px, 2.12vw, 32px)"
+    fontWeight: 650
+    lineHeight: 1.2
+    letterSpacing: "-0.025em"
+    fontVariation: "\"wdth\" 94"
   headline:
     fontFamily: "Archivo, system-ui, sans-serif"
     fontSize: "25px"
@@ -77,7 +77,7 @@ spacing:
   xl: "22px"
   page: "26px"
   rail-width: "92px"
-  titlebar-height: "40px"
+  titlebar-height: "44px"
 components:
   plate:
     backgroundColor: "{colors.graphite-ground}"
@@ -137,7 +137,7 @@ components:
 
 **Creative North Star: "The Rating Plate"**
 
-Every device reads its live state off its own rating plate, the printed spec label under real hardware: ruled cells, tiny condensed captions, firm values. The window is warm graphite with silver-white label ink, hairline rules and 3px corners. Nothing glows. The two white devices stand as product photos on a soft floor light, and everything you can know about them sits beneath them in ruled cells that never move; when the hardware changes a value, the value changes in place.
+Each device has a rating plate inspired by the printed spec label under real hardware. Warm graphite, silver-white ink and hairline rules frame the product photo. Condensed captions and firm values keep the controls legible. When the hardware reports a new value, it changes in place.
 
 Density is that of a working tool, not a showroom: a 92px rail of device thumbnails, page tabs in the title bar, a canvas with a plate across its top, and a raised side panel of settings sections divided by hairlines. The whole system runs on one variable typeface, Archivo, with the width axis doing the work: condensed caps for captions, semi-condensed tabular figures for values, normal width for reading text.
 
@@ -146,7 +146,7 @@ Colour is almost entirely neutral. Signal green appears only where something is 
 **Key Characteristics:**
 - Warm graphite ground, silver-white label ink, three quieter inks.
 - Rating plates: ruled cells, condensed caps caption over a firm tabular value.
-- Hairline rules and 3px corners; no glows, no gradients except the floor light under product photos.
+- Hairline rules, 3px control corners and 6px device frames. Keep the faint dot grid and floor light behind the photos.
 - Signal green means one thing: connected or on right now.
 - Selection is shown in ink (inverted cell), never in a signal colour.
 - One variable face (Archivo), differentiated by width rather than by family.
@@ -190,8 +190,8 @@ Graphite above is the default. Settings offers five more that keep the same stru
 **Character:** One grotesque stretched and compressed like the printing on an equipment label: condensed caps for what a value is, semi-condensed figures for the value, normal width for sentences. All figures are tabular so changing values never shift their neighbours.
 
 ### Hierarchy
-- **Wordmark** (800, 18px, `wdth` 112, -0.03em): "kit", lowercase, in the title bar only.
-- **Display** (700, 27px, `wdth` 88, line-height 1.1): device names on the home screen.
+- The **wordmark** uses lowercase kit with a yellow dot in the title bar (800, 21px, `wdth` 112, -0.04em).
+- **Device names** on Home scale from 21px to 32px (650, `wdth` 94, line-height 1.2).
 - **Headline** (700, 25px, `wdth` 88): profile, preset and page names; the profile/preset name is an editable field set in this style.
 - **Plate value** (500, 21px, `wdth` 80, tabular): numeric plate values; units in a 12px caption-ink `small`. Text values drop to 16px at `wdth` 86. EQ band values use 17px, DPI stage inputs 19px.
 - **Title** (600, 14px): side panel section titles and form row titles; a trailing 13px/400 caption-ink aside may follow ("default 800 DPI").
@@ -205,9 +205,10 @@ Graphite above is the default. Settings offers five more that keep the same stru
 
 ## Layout
 
-A fixed-chrome desktop frame: a 40px title bar (wordmark cell the width of the rail, device name, page tabs, window controls) over a 92px device rail and the page. The window is 1240x800 by default, minimum 1000x660, frameless.
+The 44px title bar contains the wordmark, device name, page tabs, Quick switch and window controls. The 92px rail stays in place beside the page. The frameless window defaults to 1240×800 and fits down to 1000×660.
 
-- **Home:** two equal columns separated by a hairline, each a stage (product photo on its floor light, absolutely placed so it shrinks with the window), the device name, a four-column rating plate of two rows, then a primary and one quiet action. Column padding 28px 36px 30px.
+- **Home** places the loadout controls above one to three equal device columns. Each frame aligns status and power, a scaled product photo, maker and model, the live rating plate and two shortcuts. The plate pairs a profile selector with a preview of the actual DPI stages, lighting or EQ.
+- **Quick switch** opens with Ctrl+K or the title bar button. The search field keeps focus while arrow keys move through the results. Enter accepts the highlighted result and Escape closes the dialog.
 - **Device pages:** a 44px strip of profile or preset tabs, then a work area of a flexible canvas (18px 26px padding) and a 372px raised side panel. The canvas carries the headline, a four-column plate, then the mouse callout drawing or the EQ graph and its ten-cell band plate.
 - **Form pages** (mic, device, settings): a single column, max 780px, rows separated by top hairlines with 15px vertical padding.
 - **Macros:** a 250px raised list beside a scrolling editor.
@@ -222,12 +223,12 @@ A fixed-chrome desktop frame: a 40px title bar (wordmark cell the width of the r
 Flat and tonal. Depth comes from three graphite steps (chrome darker than ground, panels raised lighter) and hairline borders, not from shadows. The only shadows are physical: a soft drop shadow grounding each product photo, a small shadow under slider and DPI knobs, and one diffuse shadow under the toast so it reads above the page.
 
 ### Shadow Vocabulary
-- **Photo ground** (`filter: drop-shadow(0 28px 24px rgba(0,0,0,.55))`): product photos on the home stage; rail thumbnails use `0 4px 5px rgba(0,0,0,.5)`.
+- **Photo shadows** use `0 16px 12px` on Home and `0 4px 5px` in the rail with the theme's shadow colour.
 - **Knob** (`box-shadow: 0 1px 3px rgba(0,0,0,.6)`): slider thumb and the selected DPI knob.
 - **Toast** (`box-shadow: 0 10px 30px rgba(0,0,0,.55)`): the transient status toast.
 
 ### Named Rules
-**The Nothing Glows Rule.** No coloured shadows, no outer glows, no gradient fills. The single permitted gradient is the faint radial floor light (label ink at 7% alpha) under each home product photo.
+**The Nothing Glows Rule.** Keep surfaces flat and shadows neutral. Behind the product photos, a faint dot grid fades into the background above a soft floor light.
 
 ## Shapes
 
@@ -270,14 +271,14 @@ Two-column list of options, each with a 13px ring mark (hairline-3). The chosen 
 - **Keycap** (`kbd`): 22px raised-graphite-2 chip with a hairline outline and a 2px bottom lip.
 
 ### Navigation
-- **Rail:** 72px items on chrome graphite, a 20px icon or a 56x44 device thumbnail over a condensed caps label, battery figure beneath. Hover fills raised graphite; the current item fills raised-graphite-2 with a hairline-2 inset outline. A 6px pip in the corner: green when connected, yellow while asleep, off or searching, red when not found; yellow on Settings when an update is ready.
+- The **rail** has 72px items with a 20px icon or a device thumbnail above a mixed-case label and battery figure. A short bar marks the current item on the left edge. The status pip turns green when connected, yellow while asleep, off or searching, and red when unavailable. A yellow pip on Settings indicates an update.
 - **Title bar tabs and strip tabs:** caption-ink text, label ink on hover and when selected; the selected tab gets a 2px label-ink underline sitting on the bottom hairline. Strip tabs carry a 6px status dot: green when live on the device, caption ink when stored, a faint ring otherwise.
 
 ### Mouse Callout Drawing
 The top-down mouse photo inside an SVG with captioned callouts: condensed caps caption in caption ink, value in label-ink-2, hairline-3 leader to a ringed dot. Rebindable side buttons are clickable; the selected one turns caption, value, leader and button to label ink.
 
 ### EQ Graph
-Grid lines barely above the ground, a hairline-3 zero line, the summed curve in 2.25px label ink over a 6% ink fill, the selected band's own curve dashed in caption ink. Nodes are numbered rings that invert to ink when selected. The ten-cell band plate below mirrors the nodes.
+Grid lines sit just above the ground, with a hairline-3 zero line and the summed curve in label ink. Nodes are numbered rings that invert to ink when selected. The ten-cell band plate below mirrors the nodes. A comparison preset adds a dashed reference curve. The pointer readout gives frequency and gain for both curves without switching the playing preset.
 
 ### Mic Strip
 A 58px chrome-graphite well in a hairline-2 border, with a hairline midline and 2px vertical bars growing from it. Each bar is the loudest moment of a fixed slice of time, on a dB scale so the noise floor shows, and bars never move once drawn, so a short sample simply stops partway across. Bars are signal green while sound is coming off the mic, label-ink-2 once they are a stored sample, and during playback they turn label ink as the sample plays, ahead of it faint ink.

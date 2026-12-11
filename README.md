@@ -60,10 +60,14 @@ Headset
 - The headset is restored as the default playback and recording device whenever it reconnects.
 
 App
+- Switch profiles and presets on Home. Save a loadout to recall several choices together from Home or the tray.
+- Press Ctrl+K to find a page, switch profiles or open a macro for editing.
+- Compare two EQ curves and undo edits to sound, lighting and macro steps.
 - The headset's and mouse's battery on the taskbar next to the clock (🎧 53% 🖱 93%), red at 15% or less, with a
   bolt while charging.
 - The tray icon warns when a device that isn't charging drops to 15% battery.
-- All settings export to and import from one JSON file. kit saves the previous settings before an import.
+- Export device settings to one JSON file. kit backs up the current settings before importing.
+- Loadouts, device choices and appearance stay on the PC.
 - A log file, and a diagnostics file from Settings for reporting a problem.
 - Signed updates from this repo's releases, installed from Settings or the tray.
 

@@ -111,7 +111,7 @@ pub fn set_denoise(app: &AppHandle, on: bool) {
 }
 
 /// Replace the whole config (the UI saves this way) and apply what changed.
-pub fn update_config(app: &AppHandle, mut config: Config) {
+pub fn update_config(app: &AppHandle, mut config: Config) -> Result<(), String> {
     let (menu_changed, keep_default_on) = {
         let shared = app.state::<Shared>();
         let mut core = shared.core.lock().unwrap();
@@ -122,8 +122,8 @@ pub fn update_config(app: &AppHandle, mut config: Config) {
         let menu_changed = tray_entries(&core) != tray_entries(&config)
             || core.mic.denoise != config.mic.denoise;
         let keep_default_on = config.keep_default && !core.keep_default;
+        config.save(&shared.config_path).map_err(|e| format!("Headset settings: {e}"))?;
         *core = config;
-        save(&shared, &core);
         (menu_changed, keep_default_on)
     };
     apply(app);
@@ -133,22 +133,24 @@ pub fn update_config(app: &AppHandle, mut config: Config) {
     if menu_changed {
         tray::refresh(app);
     }
+    Ok(())
 }
 
 /// Take in a settings file: its config, or what it adds to the one here.
-pub fn import(app: &AppHandle, mut config: Config, replace: bool) {
+pub fn import(app: &AppHandle, mut config: Config, replace: bool) -> Result<(), String> {
     let active = config.active.clone();
     if !replace {
         let mut merged = app.state::<Shared>().core.lock().unwrap().clone();
         merged.add_from(config);
         config = merged;
     }
-    update_config(app, config);
+    update_config(app, config)?;
     // `update_config` leaves the active preset alone.
     if replace {
         activate(app, &active);
     }
     emit_state(app);
+    Ok(())
 }
 
 /// Play an EQ without saving it (live preview while dragging) in kit's EQ.

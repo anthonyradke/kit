@@ -130,14 +130,14 @@ pub fn settings_import(app: AppHandle, path: String, mouse: bool, keyboard: bool
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     keep_current(&app, &dir)?;
     if let Some(config) = bundle.mouse.filter(|_| mouse) {
-        mouse::state::import(&app, config, replace);
+        mouse::state::import(&app, config, replace)?;
     }
     // Lighting effects and keymaps only mean something on the keyboard they were made for.
     if let Some(config) = bundle.keyboard.filter(|c| keyboard && Some(c.model) == setup::keyboard_model(&app)) {
-        keyboard::state::import(&app, config, replace);
+        keyboard::state::import(&app, config, replace)?;
     }
     if let Some(config) = bundle.headset.filter(|_| headset) {
-        headset::state::import(&app, config, replace);
+        headset::state::import(&app, config, replace)?;
     }
     Ok(())
 }

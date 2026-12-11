@@ -171,7 +171,7 @@ pub fn set_model(app: &AppHandle, model: Option<Model>) {
 }
 
 /// Replace the whole config (the UI saves this way) and apply what changed.
-pub fn update_config(app: &AppHandle, mut config: Config) {
+pub fn update_config(app: &AppHandle, mut config: Config) -> Result<(), String> {
     let exists = macro_exists(app);
     let (lighting_changed, menu_changed) = {
         let shared = app.state::<Shared>();
@@ -191,6 +191,7 @@ pub fn update_config(app: &AppHandle, mut config: Config) {
         }
         config.normalize();
         config.drop_missing_macros(|id| exists.iter().any(|m| m == id));
+        config.save(&shared.config_path).map_err(|e| format!("Keyboard settings: {e}"))?;
         if core.active_key_profile().keymap != config.active_key_profile().keymap {
             let _ = shared.tx.send(Cmd::SyncKeymap);
         }
@@ -201,7 +202,6 @@ pub fn update_config(app: &AppHandle, mut config: Config) {
             crate::mouse::exec::cancel_all(app);
         }
         *core = config;
-        save(&shared, &core);
         (lighting_changed, menu_changed)
     };
     if lighting_changed {
@@ -213,11 +213,12 @@ pub fn update_config(app: &AppHandle, mut config: Config) {
     if menu_changed {
         tray::refresh(app);
     }
+    Ok(())
 }
 
 /// Take in a settings file made for this keyboard: its config, or what it adds
 /// to the one here. Unlike a UI save this does bring keymaps in.
-pub fn import(app: &AppHandle, mut config: Config, replace: bool) {
+pub fn import(app: &AppHandle, mut config: Config, replace: bool) -> Result<(), String> {
     let exists = macro_exists(app);
     {
         let shared = app.state::<Shared>();
@@ -226,13 +227,15 @@ pub fn import(app: &AppHandle, mut config: Config, replace: bool) {
             // The board still holds the old keymap: reading it back mustn't undo this.
             config.on_board.clear();
             config.adopted |= core.adopted;
-            *core = config;
         } else {
-            core.add_from(config);
+            let mut merged = core.clone();
+            merged.add_from(config);
+            config = merged;
         }
-        core.normalize();
-        core.drop_missing_macros(|id| exists.iter().any(|m| m == id));
-        save(&shared, &core);
+        config.normalize();
+        config.drop_missing_macros(|id| exists.iter().any(|m| m == id));
+        config.save(&shared.config_path).map_err(|e| format!("Keyboard settings: {e}"))?;
+        *core = config;
         // Through a board read: the file may be from before a firmware change.
         let _ = shared.tx.send(Cmd::TakeInKeymap);
     }
@@ -242,6 +245,7 @@ pub fn import(app: &AppHandle, mut config: Config, replace: bool) {
     hotkeys::register(app);
     tray::refresh(app);
     emit_state(app);
+    Ok(())
 }
 
 /// The first time kit sees an NK65, keep the lighting it already has (set in

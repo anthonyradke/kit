@@ -127,8 +127,24 @@ pub fn cycle_dpi(app: &AppHandle) {
     emit_state(app);
 }
 
+/// A temporary stage, like cycling with a side button. Ignore a stale selection
+/// if a hotkey or tray action has already switched the profile.
+pub fn select_stage(app: &AppHandle, profile: &str, stage: usize) -> Result<(), String> {
+    {
+        let shared = app.state::<Shared>();
+        let mut core = shared.core.lock().unwrap();
+        if core.config.active != profile || stage >= core.config.active_profile().dpi_stages.len() {
+            return Err("The active profile changed. Pick a DPI stage again.".into());
+        }
+        core.dpi_stage = stage;
+    }
+    apply_active(app);
+    emit_state(app);
+    Ok(())
+}
+
 /// Replace the whole config (the UI saves this way) and apply what changed.
-pub fn update_config(app: &AppHandle, mut config: Config) {
+pub fn update_config(app: &AppHandle, mut config: Config) -> Result<(), String> {
     let (menu_changed, macros_changed) = {
         let shared = app.state::<Shared>();
         let mut core = shared.core.lock().unwrap();
@@ -136,6 +152,7 @@ pub fn update_config(app: &AppHandle, mut config: Config) {
         // or side button switched must not switch back.
         config.active = core.config.active.clone();
         config.normalize();
+        config.save(&shared.config_path).map_err(|e| format!("Mouse settings: {e}"))?;
         let menu_changed = tray_entries(&core.config) != tray_entries(&config);
         let old = core.config.active_profile().clone();
         let new = config.active_profile();
@@ -150,7 +167,6 @@ pub fn update_config(app: &AppHandle, mut config: Config) {
             let _ = shared.exec_tx.send(exec::Msg::CancelAll);
         }
         core.config = config;
-        save(&shared, &core.config);
         (menu_changed, macros_changed)
     };
     apply_active(app);
@@ -162,22 +178,24 @@ pub fn update_config(app: &AppHandle, mut config: Config) {
     if macros_changed {
         crate::keyboard::state::macros_changed(app);
     }
+    Ok(())
 }
 
 /// Take in a settings file: its config, or what it adds to the one here.
-pub fn import(app: &AppHandle, mut config: Config, replace: bool) {
+pub fn import(app: &AppHandle, mut config: Config, replace: bool) -> Result<(), String> {
     let active = config.active.clone();
     if !replace {
         let mut merged = app.state::<Shared>().core.lock().unwrap().config.clone();
         merged.add_from(config);
         config = merged;
     }
-    update_config(app, config);
+    update_config(app, config)?;
     // `update_config` leaves the active profile alone.
     if replace {
         activate(app, &active);
     }
     emit_state(app);
+    Ok(())
 }
 
 /// What the tray menu shows: the active profile and every profile's name.

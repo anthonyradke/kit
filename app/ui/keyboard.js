@@ -18,6 +18,25 @@ const F13 = 0x68;
 // Status (keymap, battery) arrives as "keyboard" events from the worker; a save
 // reply may predate a key write still in its queue, so it isn't taken from here.
 const keyboardSaver = makeSaver("keyboard_save", kcfg, () => {});
+const lightingHistory = editHistory();
+let lightSlider = null;
+
+// Undo a gesture on one lighting preset without touching keymaps, device
+// options, or a name the user has edited since.
+function rememberLighting() {
+  const p = lightPreset();
+  lightingHistory.before(p.id, p);
+}
+
+function restoreLighting(redo) {
+  if (kv.painting || lightSlider) return;
+  const p = lightPreset();
+  const previous = lightingHistory.take(p.id, p, redo);
+  if (!previous) return;
+  Object.assign(p, previous, { name: p.name });
+  kv.fxGroup = null;
+  lightChanged();
+}
 
 // ---------- key names (HID usages = QMK basic keycodes) ----------
 
@@ -267,25 +286,6 @@ function lightingCell(key, span = 2) {
   const p = lightPreset();
   const caption = kst().connected ? "Lighting · on keyboard" : "Lighting";
   return cell(key, caption, esc(p.name), { span, cls: "text" });
-}
-
-// Cells for the home screen.
-function keyboardPlateCells() {
-  const s = kst();
-  const p = lightPreset();
-  const cells = [keyStatusCell("k-status")];
-  cells.push(isNk() ? cell("k-profile", "Profile", esc(activeKeyProfile().name), { cls: "text" }) : battery("k-bat", s.connected ? s.battery : null, s.charging));
-  cells.push(cell("k-fx", "Effect", esc(fxOf(p).name), { cls: "text" }));
-  cells.push(cell("k-bright", "Brightness", `${p.brightness}<small>%</small>`));
-  cells.push(lightingCell("k-light"));
-  if (isNk()) {
-    const kit = kcfg().kitKeys.filter(Boolean).length + Object.keys(kcfg().onboard).length;
-    cells.push(cell("k-macros", "Macros on keys", kit ? `${kit} ${kit > 1 ? "keys" : "key"}` : "None", { span: 2, cls: `text ${kit ? "" : "dim"}` }));
-  } else {
-    const n = kcfg().bindings.length;
-    cells.push(cell("k-bind", "Keys handled by kit", n ? `${n} ${n > 1 ? "keys" : "key"}` : "None", { span: 2, cls: `text ${n ? "" : "dim"}` }));
-  }
-  return cells;
 }
 
 // Labels for the macro editor's "Bound to" cell.
@@ -615,15 +615,20 @@ function ledColor(k, p) {
 const sim = new LightSim();
 let simLeds = null;
 let simAt = 0;
+let simFrame = 0;
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+function watchLighting() {
+  if (!simFrame && $(".board.fx-sim")) simFrame = requestAnimationFrame(simStep);
+}
 function simStep(now) {
-  requestAnimationFrame(simStep);
+  simFrame = 0;
   const board = document.querySelector(".board.fx-sim");
   if (!board) {
     simAt = 0;
     return;
   }
-  if (simAt && now - simAt < 33) return;
+  if (!reducedMotion.matches) simFrame = requestAnimationFrame(simStep);
+  if (simFrame && simAt && now - simAt < 33) return;
   const dt = simAt && !reducedMotion.matches ? Math.min(100, now - simAt) : 0;
   simAt = now;
   simLeds = sim.step(dt, lightPreset(), kitFirst(), kst().kitFirmware || 0, !reducedMotion.matches);
@@ -632,7 +637,7 @@ function simStep(now) {
     if (l) el.style.setProperty("--led", ledHex(simLeds[l.i]));
   }
 }
-requestAnimationFrame(simStep);
+reducedMotion.addEventListener("change", watchLighting);
 
 function lightStrip() {
   const tabs = kcfg()
@@ -670,7 +675,7 @@ function lightingPage() {
     <div class="work">
       <section class="canvas">
         <div class="canvas-head">
-          <input class="pname" data-field="light-name" value="${esc(p.name)}" spellcheck="false" maxlength="40" aria-label="Lighting name" />
+          <input class="pname" data-field="light-name" data-key="${esc(p.id)}" value="${esc(p.name)}" spellcheck="false" maxlength="40" aria-label="Lighting name" />
           <div class="pactions">
             ${kst().connected ? `<span class="live-mark">On keyboard</span>` : `<span class="off-mark">Active lighting</span>`}
             <button class="tbtn" data-act="light-duplicate">${icons.copy}Duplicate</button>
@@ -683,9 +688,10 @@ function lightingPage() {
           cell("bright", "Brightness", `${p.brightness}<small>%</small>`),
           isNk() ? cell("store", "Stored", kst().connected ? "On keyboard" : "In kit", { cls: "text" }) : cell("lights", "Lights", kst().lightsAsleep ? "Off · idle" : kst().connected ? "On" : "—", { cls: `text ${kst().connected && !kst().lightsAsleep ? "" : "dim"}` }),
         ])}
+        <div class="preview-tools">${lightingHistory.buttons(p.id, "light")}<span>Lighting preview</span></div>
         <div style="--fx-speed:${speedMs.toFixed(1)}s;display:contents">${board}</div>
       </section>
-      <aside class="panel">
+      <aside class="panel" data-key="lighting-${esc(p.id)}">
         ${fxPicker(p, fx)}
         ${fxSettings(p, fx)}
         ${painting ? paintSection(p) : ""}
@@ -693,6 +699,12 @@ function lightingPage() {
       </aside>
     </div>
   </div>`;
+}
+
+function lightingThumbnail(p, id = p.effect) {
+  if (isNk() && (kst().lighting === "rgbMatrix" || id >= 200)) return fxThumb(id, p, kitFirst(), kst().kitFirmware || 0);
+  const key = ["lg", isNk(), id, p.color1, p.color2, JSON.stringify(p.keys)].join("|");
+  return drawThumb(key, layout(), (k) => ledColor(k, { ...p, effect: id, brightness: 100 }));
 }
 
 // Effects as picture cards, one group at a time, with starred ones first.
@@ -714,7 +726,7 @@ function fxPicker(p, fx) {
     .map((f) => {
       const on = f.id === fx.id;
       const fav = favs.includes(f.key);
-      const thumb = isNk() && (kst().lighting === "rgbMatrix" || f.id >= 200) ? fxThumb(f.id, p, kitFirst(), kst().kitFirmware || 0) : drawThumb(["lg", isNk(), f.id, p.color1, p.color2, JSON.stringify(p.keys)].join("|"), layout(), (k) => ledColor(k, { ...p, effect: f.id, brightness: 100 }));
+      const thumb = lightingThumbnail(p, f.id);
       return `<button class="fxcard ${on ? "on" : ""}" data-act="light-fx" data-v="${f.id}" role="radio" aria-checked="${on}"><span class="fxthumb" style="background-image:url(${thumb})"></span><span class="fxname">${esc(f.name)}</span><span class="fxstar ${fav ? "on" : ""}" data-act="fx-fav" data-key="${f.key}" title="${fav ? "Remove from favorites" : "Add to favorites"}">${fav ? "★" : "☆"}</span></button>`;
     })
     .join("");
@@ -928,14 +940,14 @@ function keyboardDevicePage() {
 
 async function activateLighting(id) {
   kv.fxGroup = null;
-  await keyboardSaver.flush();
-  K = await invoke("activate_lighting", { id });
+  if (!(await keyboardSaver.flush())) return;
+  onKeyboardState(await invoke("activate_lighting", { id }));
   render();
 }
 
 async function activateKeyProfile(id) {
-  await keyboardSaver.flush();
-  K = await invoke("activate_key_profile", { id });
+  if (!(await keyboardSaver.flush())) return;
+  onKeyboardState(await invoke("activate_key_profile", { id }));
   kv.profileId = id;
   render();
 }
@@ -1015,7 +1027,7 @@ async function bindSwitchKey(target) {
   kcfg().switchKeys[i] = target;
   // kit has to know the key before the board sends it.
   keyboardSaver.save(0);
-  await keyboardSaver.flush();
+  if (!(await keyboardSaver.flush())) return;
   setKeycode(F13 + i);
 }
 
@@ -1049,7 +1061,7 @@ async function bindMacroToKey(macroId) {
   }
   // The macro has to be on the board before the key points at it.
   keyboardSaver.save(0);
-  await keyboardSaver.flush();
+  if (!(await keyboardSaver.flush())) return;
   setKeycode(code);
 }
 
@@ -1117,6 +1129,9 @@ function paintKey(id) {
   if (!k || k.usage == null) return;
   const p = lightPreset();
   const z = zoneOf(k.usage);
+  if (p.keys[z] === (kv.erase ? undefined : kv.brush)) return;
+  if (!kv.painted) rememberLighting();
+  kv.painted = true;
   if (kv.erase) delete p.keys[z];
   else p.keys[z] = kv.brush;
   keyboardSaver.save(150);
@@ -1230,6 +1245,8 @@ Object.assign(handlers, {
   "light-preset"(el) {
     if (el.dataset.id !== kcfg().active) activateLighting(el.dataset.id);
   },
+  "light-undo": () => restoreLighting(false),
+  "light-redo": () => restoreLighting(true),
   async "light-new"() {
     const base = lightPreset();
     const p = { ...structuredClone(base), id: newId(), name: `Lighting ${kcfg().presets.length + 1}`, keys: {} };
@@ -1251,6 +1268,7 @@ Object.assign(handlers, {
     const p = lightPreset();
     armDelete(p.id, async () => {
       const i = kcfg().presets.indexOf(p);
+      lightingHistory.clear(p.id);
       kcfg().presets.splice(i, 1);
       keyboardSaver.save(0);
       await activateLighting(kcfg().presets[Math.max(0, i - 1)].id);
@@ -1260,6 +1278,8 @@ Object.assign(handlers, {
   "light-fx"(el) {
     const p = lightPreset();
     const id = Number(el.dataset.v);
+    if (fxOf(p).id === id && (p.brightness || !id)) return;
+    rememberLighting();
     // The current card again keeps its "only the latest press" choice.
     if (fxOf(p).id !== id) p.effect = id;
     if (p.effect !== 0 && p.brightness === 0) p.brightness = 80;
@@ -1285,8 +1305,11 @@ Object.assign(handlers, {
   },
   "light-hit"(el) {
     sim.hit(el.dataset.k);
+    watchLighting();
   },
   "light-color"(el) {
+    if (lightPreset()[el.dataset.field] === el.dataset.c) return;
+    rememberLighting();
     lightPreset()[el.dataset.field] = el.dataset.c;
     lightChanged();
   },
@@ -1300,8 +1323,14 @@ Object.assign(handlers, {
     render();
   },
   "paint-clear"() {
+    rememberLighting();
     lightPreset().keys = {};
     lightChanged();
+  },
+  "paint-key"(el, e) {
+    if (e.detail || !el.closest(".paintable")) return;
+    kv.painted = false;
+    paintKey(el.dataset.k);
   },
   "idle-off"(el) {
     kcfg().idleOff = Number(el.dataset.v);
@@ -1357,6 +1386,7 @@ Object.assign(inputFields, {
 });
 
 function hsInput(el) {
+  beginLightSlider(el);
   const box = el.closest(".cpick");
   const h = Number(box.querySelector(".hue").value);
   const s = Number(box.querySelector(".sat").value) / 100;
@@ -1367,7 +1397,13 @@ function hsInput(el) {
   invoke("preview_lighting", { preset: lightPreset() });
 }
 
+function beginLightSlider(el) {
+  if (lightSlider !== el) rememberLighting();
+  lightSlider = el;
+}
+
 function sliderInput(el, field, label) {
+  beginLightSlider(el);
   const v = Number(el.value);
   el.style.setProperty("--p", `${v}%`);
   lightPreset()[field] = v;
@@ -1381,22 +1417,8 @@ Object.assign(changeFields, {
     kcfg().sleepOff = el.checked;
     keyboardSaver.save(0);
   },
-  "light-bright"() {
-    lightChanged();
-  },
-  "light-speed"() {
-    lightChanged();
-  },
-  "light-bg"() {
-    lightChanged();
-  },
-  "hs-hue"() {
-    lightChanged();
-  },
-  "hs-sat"() {
-    lightChanged();
-  },
   "fx-single"(el) {
+    rememberLighting();
     const p = lightPreset();
     const fx = fxOf(p);
     if (fx.single != null) p.effect = el.checked ? fx.single : fx.id;
@@ -1408,10 +1430,12 @@ Object.assign(changeFields, {
     render();
   },
   "ind-on"(el) {
+    rememberLighting();
     lightPreset().indicators[Number(el.dataset.i)] = el.checked ? "#ff4040" : null;
     lightChanged();
   },
   "ind-color"(el) {
+    rememberLighting();
     lightPreset().indicators[Number(el.dataset.i)] = el.value;
     lightChanged();
   },
@@ -1426,20 +1450,34 @@ Object.assign(changeFields, {
   },
 });
 
+for (const field of ["light-bright", "light-speed", "light-bg", "hs-hue", "hs-sat"]) {
+  changeFields[field] = () => {
+    lightSlider = null;
+    lightChanged();
+  };
+}
+
 // Paint by click or drag over the keys.
 document.addEventListener("pointerdown", (e) => {
   const key = e.target.closest(".paintable [data-k]");
   if (!key || e.button !== 0) return;
   e.preventDefault();
   kv.painting = true;
+  kv.painted = false;
   paintKey(key.dataset.k);
 });
 document.addEventListener("pointerover", (e) => {
   if (!kv.painting) return;
+  if (!(e.buttons & 1)) {
+    kv.painting = false;
+    return;
+  }
   const key = e.target.closest(".paintable [data-k]");
   if (key) paintKey(key.dataset.k);
 });
 document.addEventListener("pointerup", () => (kv.painting = false));
+document.addEventListener("pointercancel", () => (kv.painting = false));
+window.addEventListener("blur", () => (kv.painting = false));
 
 function stopListening() {
   if (kv.listening) invoke("resume_hotkeys");
@@ -1486,7 +1524,15 @@ function leaveKeyboard() {
 }
 
 function onKeyboardState(payload) {
-  if (keyboardSaver.unsaved()) {
+  if (payload.config.active !== kcfg().active) {
+    kv.painting = false;
+    kv.fxGroup = null;
+    if (lightSlider) {
+      lightSlider = null;
+      keyboardSaver.save(0);
+    }
+  }
+  if (keyboardSaver.unsaved() || lightSlider) {
     // Keymaps only change through the backend, so its copy is always the newest.
     const fresh = new Map(payload.config.profiles.map((p) => [p.id, p.keymap]));
     for (const p of kcfg().profiles) p.keymap = fresh.get(p.id) ?? p.keymap;

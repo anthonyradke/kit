@@ -6,11 +6,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
-use crate::{badge, headset, keyboard, mouse, setup, taskbar, update};
+use crate::{badge, headset, keyboard, loadout, mouse, setup, taskbar, update};
 
 const TRAY_ID: &str = "main";
 /// The same level the window turns a battery red at.
@@ -21,6 +21,7 @@ const PROFILE_PREFIX: &str = "profile:";
 const PRESET_PREFIX: &str = "preset:";
 const LIGHTING_PREFIX: &str = "light:";
 const KEY_PROFILE_PREFIX: &str = "keys:";
+const LOADOUT_PREFIX: &str = "loadout:";
 
 /// The icon has the low-battery mark.
 static MARKED: AtomicBool = AtomicBool::new(false);
@@ -56,6 +57,12 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
                     keyboard::state::activate(app, preset);
                 } else if let Some(profile) = id.strip_prefix(KEY_PROFILE_PREFIX) {
                     keyboard::state::activate_profile(app, profile);
+                } else if let Some(id) = id.strip_prefix(LOADOUT_PREFIX) {
+                    // The menu may have been open while a profile was deleted.
+                    if let Err(err) = loadout::activate(app, id) {
+                        log::warn!("couldn't apply loadout: {err}");
+                        refresh(app);
+                    }
                 }
             }
         })
@@ -71,62 +78,47 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
 
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::new(app)?;
-    let (profiles, active_profile) = {
-        let shared = app.state::<mouse::state::Shared>();
-        let core = shared.core.lock().unwrap();
-        let profiles: Vec<(String, String)> =
-            core.config.profiles.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
-        (profiles, core.config.active.clone())
-    };
-    let (presets, active_preset, denoise) = {
-        let shared = app.state::<headset::state::Shared>();
-        let config = shared.core.lock().unwrap();
-        let presets: Vec<(String, String)> = config.presets.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
-        (presets, config.active.clone(), config.mic.denoise)
-    };
-    let (lights, active_light, key_profiles, active_keys) = {
-        let shared = app.state::<keyboard::state::Shared>();
-        let config = shared.core.lock().unwrap();
-        let lights: Vec<(String, String)> = config.presets.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
-        let key_profiles: Vec<(String, String)> = config.profiles.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
-        (lights, config.active.clone(), key_profiles, config.active_profile.clone())
-    };
-    let devices = setup::get(app);
+    let now = loadout::Snapshot::read(app);
+    let devices = &now.devices;
     // Before setup, show everything rather than an empty menu.
     let all = !devices.setup_done;
-    let nk65 = setup::keyboard_model(app) == Some(keyboard::config::Model::Nk65);
+    let nk65 = devices.keyboard.as_ref().is_some_and(|k| k.model == keyboard::config::Model::Nk65);
 
-    if all || devices.mouse.is_some() {
-        menu.append(&MenuItem::with_id(app, "h-mouse", "Mouse profile", false, None::<&str>)?)?;
-        for (id, name) in profiles {
-            let checked = id == active_profile;
-            menu.append(&CheckMenuItem::with_id(app, format!("{PROFILE_PREFIX}{id}"), name, true, checked, None::<&str>)?)?;
+    if !devices.loadouts.is_empty() {
+        let submenu = Submenu::new(app, "Loadouts", true)?;
+        for loadout in &devices.loadouts {
+            let changes = loadout.changes(&now);
+            let checked = changes == Ok(loadout::Changes::default());
+            let enabled = changes.is_ok() && !checked;
+            let id = format!("{LOADOUT_PREFIX}{}", loadout.id);
+            submenu.append(&CheckMenuItem::with_id(app, id, loadout.name.replace('&', "&&"), enabled, checked, None::<&str>)?)?;
         }
+        menu.append(&submenu)?;
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+    }
+    let append = |header, label, prefix, choices: &loadout::Choices| -> tauri::Result<()> {
+        menu.append(&MenuItem::with_id(app, header, label, false, None::<&str>)?)?;
+        for (id, name) in &choices.items {
+            let checked = *id == choices.active;
+            menu.append(&CheckMenuItem::with_id(app, format!("{prefix}{id}"), name, true, checked, None::<&str>)?)?;
+        }
+        Ok(())
+    };
+    if all || devices.mouse.is_some() {
+        append("h-mouse", "Mouse profile", PROFILE_PREFIX, &now.mouse)?;
         menu.append(&PredefinedMenuItem::separator(app)?)?;
     }
     if nk65 {
-        menu.append(&MenuItem::with_id(app, "h-keys", "Keyboard profile", false, None::<&str>)?)?;
-        for (id, name) in key_profiles {
-            let checked = id == active_keys;
-            menu.append(&CheckMenuItem::with_id(app, format!("{KEY_PROFILE_PREFIX}{id}"), name, true, checked, None::<&str>)?)?;
-        }
+        append("h-keys", "Keyboard profile", KEY_PROFILE_PREFIX, &now.keys)?;
         menu.append(&PredefinedMenuItem::separator(app)?)?;
     }
     if devices.keyboard.is_some() {
-        menu.append(&MenuItem::with_id(app, "h-keyboard", "Keyboard lighting", false, None::<&str>)?)?;
-        for (id, name) in lights {
-            let checked = id == active_light;
-            menu.append(&CheckMenuItem::with_id(app, format!("{LIGHTING_PREFIX}{id}"), name, true, checked, None::<&str>)?)?;
-        }
+        append("h-keyboard", "Keyboard lighting", LIGHTING_PREFIX, &now.lighting)?;
         menu.append(&PredefinedMenuItem::separator(app)?)?;
     }
     if all || devices.headset.is_some() {
-        menu.append(&MenuItem::with_id(app, "h-headset", "Headset EQ", false, None::<&str>)?)?;
-        for (id, name) in presets {
-            let checked = id == active_preset;
-            menu.append(&CheckMenuItem::with_id(app, format!("{PRESET_PREFIX}{id}"), name, true, checked, None::<&str>)?)?;
-        }
-        menu.append(&CheckMenuItem::with_id(app, "denoise", "Mic noise suppression", true, denoise, None::<&str>)?)?;
+        append("h-headset", "Headset EQ", PRESET_PREFIX, &now.headset)?;
+        menu.append(&CheckMenuItem::with_id(app, "denoise", "Mic noise suppression", true, now.denoise, None::<&str>)?)?;
         menu.append(&MenuItem::with_id(app, "default", "Use headset as default device", true, None::<&str>)?)?;
         menu.append(&PredefinedMenuItem::separator(app)?)?;
     }
@@ -200,7 +192,7 @@ pub fn refresh_status(app: &AppHandle) {
             let config = k.core.lock().unwrap();
             (config.active_key_profile().name.clone(), config.active_preset().name.clone())
         };
-        if setup::keyboard_model(app) == Some(keyboard::config::Model::Nk65) {
+        if devices.keyboard.as_ref().is_some_and(|k| k.model == keyboard::config::Model::Nk65) {
             text.push_str(&format!("\nKeyboard · {keys} · {light}"));
         } else {
             text.push_str(&format!("\nKeyboard · {light}"));

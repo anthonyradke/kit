@@ -10,13 +10,14 @@ web
 The owner, a PC gamer on Windows 11 with a white Logitech PRO X Superlight (original, Lightspeed receiver), a white SteelSeries Arctis Nova 5 headset and an NK65 Milkshake Edition keyboard (VIA firmware); and the owner's brother, with the black mouse and headset and a Logitech PRO X TKL LIGHTSPEED keyboard. A first-run setup picks which devices (and colors) are on the PC. Opens the app in a mix of ways: occasional set-up sessions (profiles, macros, EQ presets), and frequent quick checks of battery or a quick switch. Day-to-day switching mostly happens from global hotkeys, a side button or the tray, without the window.
 
 ## Product Purpose
-kit replaces Logitech G HUB, SteelSeries GG / Sonar and the VIA web app, which were unreliable or clumsy (G HUB's per-app switching never worked; Sonar's virtual audio devices broke inputs and outputs). It talks to both devices directly and stays tiny when the window is closed. Success: the devices just work, settings survive sleep, wake and reboots, and the app never gets in the way.
+kit replaces Logitech G HUB, SteelSeries GG / Sonar and the VIA web app. It talks directly to the mouse, keyboard and headset, and stays small when the window is closed. Settings should survive sleep, wake and reboots. A quick switch should take only a few seconds, even mid-game.
 
 ## Positioning
-A personal, single-purpose replacement for two vendors' bloated suites, covering exactly this mouse and this headset. No virtual audio devices, no accounts, no popups. The headset EQ runs on the headset's own onboard DSP, or optionally in kit's APO on the headset's output (Sonar's curve, matched to 0.1 dB); either way it keeps working even when kit is not running.
+A personal desktop utility for the two setups above. No accounts or virtual audio devices. The EQ and mic effects run on the headset’s real Windows audio endpoints and keep working when kit is closed.
 
 ## Operating Context
-- Tauri 2 desktop app, frameless window drawing its own title bar; plain HTML/CSS/JS (no bundler, no Node). Window ~1240x800, min 1000x660; maximize and F11 full screen work.
+- Tauri 2 desktop app, frameless window with a custom title bar and plain HTML/CSS/JS. Window 1240x800, minimum 1000x660. Maximize and F11 full screen work.
+- Home offers per-device switches and loadouts that recall several profile and preset selections together. Ctrl+K searches selections, pages and macros. Loadouts belong to this PC and also appear in the tray.
 - Closing the window destroys the webview; the app lives in the system tray. Only tray Quit exits.
 - Used at a gaming desk, often at night, often while a game is running.
 

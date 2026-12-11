@@ -1,0 +1,69 @@
+/* Keep the recorder and step controls in reach for long sequences. */
+.mpage .meditor {
+  display: flex;
+  flex-direction: column;
+  padding: 18px 26px;
+}
+.mpage .list-head { padding-bottom: 14px; }
+.mpage .mrow { padding: 11px 12px; gap: 3px; }
+.mpage .mrow + .mrow { margin-top: 3px; }
+.mpage .mname { font-weight: 600; font-size: 14px; }
+.mpage .mrow.sel .mmeta { color: var(--ink-2); }
+.mpage .mrow.sel:disabled { opacity: 1; }
+.mpage .meditor > .plate { flex: none; margin-top: 12px; }
+.mpage .cell .seg { display: flex; margin-top: 5px; }
+.mpage .cell .seg button { flex: 1; padding: 5px 6px; }
+.mpage .cell .inline { margin-top: 5px; }
+.mpage .cell .field { width: 64px; height: 29px; }
+.mpage .cell:not(.b-end) .val { margin-top: 6px; }
+.mpage .steps-head { flex: none; margin: 18px 0 10px; gap: 8px; }
+.mpage .tools { gap: 4px; }
+.mpage .delay-tools {
+  flex: none;
+  padding: 6px 10px 6px 14px;
+  border: 1px solid var(--rule-2);
+  border-radius: 3px 3px 0 0;
+  background: var(--raise);
+}
+.mpage .delay-tools .inline { margin-right: 6px; }
+.mpage .delay-tools .field { width: 72px; }
+.mpage .delay-tools button:last-child { margin-left: auto; }
+.mpage .rec-bar { flex: none; margin-bottom: 0; }
+.mpage .rec-bar .grow { color: var(--ink-2); }
+.mpage .rec-time { min-width: 44px; }
+
+.mpage .steps {
+  flex: 1;
+  min-width: 0;
+  min-height: 132px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow-y: auto;
+}
+.mpage .step { min-height: 40px; padding: 4px 10px; }
+.mpage .step.delay { min-height: 36px; }
+.mpage .step-idx { color: var(--ink-3); }
+.mpage .step-time {
+  width: 88px;
+  padding-right: 16px;
+  text-align: right;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-variation-settings: var(--semi);
+  border-right: 1px solid var(--rule-2);
+}
+.mpage .step-kind > svg:first-child { width: 18px; }
+.mpage .step-kind .arrow svg { color: inherit; }
+.mpage .step-kind kbd { max-width: 50%; overflow: hidden; }
+.mpage .step-tools { opacity: .7; }
+.mpage .step:hover .step-tools, .mpage .step:focus-within .step-tools { opacity: 1; }
+.mpage .step-tools button { width: 30px; height: 28px; }
+.mpage .step-tools button:disabled { pointer-events: none; }
+
+@media (max-width: 1150px) {
+  .mpage { grid-template-columns: 214px minmax(0, 1fr); }
+  .mpage .meditor { padding: 14px 18px; }
+  .mpage .steps-head { margin-top: 12px; }
+  .mpage .tbtn { padding: 0 7px; }
+}

@@ -6,6 +6,8 @@
   <title>kit</title>
   <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="home.css" />
+  <link rel="stylesheet" href="macros.css" />
   <script src="theme.js"></script>
 </head>
 <body>
@@ -14,6 +16,10 @@
     <div class="tb-title" id="tb-title" data-tauri-drag-region></div>
     <nav class="tabs" id="tabs" aria-label="Sections"></nav>
     <div class="tb-spacer" data-tauri-drag-region></div>
+    <button class="quick-open" data-act="quick-open" aria-label="Quick switch" aria-keyshortcuts="Control+k" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
+      Quick switch <kbd>Ctrl K</kbd>
+    </button>
     <button class="tb-upd" id="upd" data-act="update" hidden></button>
     <div class="win-controls">
       <button class="win-btn" data-act="win-min" title="Minimize" aria-label="Minimize">
@@ -33,12 +39,15 @@
     <main id="main" class="main"></main>
   </div>
   <div id="toast" class="toast" role="status"></div>
+  <dialog id="picker" aria-labelledby="picker-title"></dialog>
 
   <script src="core.js"></script>
   <script src="mouse.js"></script>
   <script src="headset.js"></script>
   <script src="lighting.js"></script>
   <script src="keyboard.js"></script>
+  <script src="home.js"></script>
+  <script src="switch.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

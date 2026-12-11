@@ -3,6 +3,18 @@
 How each part of kit talks to its device, and the reasoning behind the less obvious choices. The
 [README](../README.md#how-it-works) has the overview diagram.
 
+## Loadouts and edits
+
+Home, Quick switch and the tray share the loadouts in `app.json`. Each refers to saved profile and preset IDs
+on this PC. Choosing “Leave unchanged” skips a device. A reference to a deleted profile or a different
+keyboard blocks the whole switch. `app/src-tauri/src/loadout.rs` validates the selections before asking each worker to
+apply its part. Devices can be asleep when a loadout is selected. The window shows their connection state
+separately. A temporary DPI stage lasts until the profile changes or its stages are edited.
+
+The window keeps up to 40 undo steps per EQ preset, lighting preset or macro while open. Each device has
+one queue for debounced edits. Closing the window, switching the active profile or exporting settings waits
+for pending writes. Comparing EQ curves only draws a second response in the window.
+
 ## Mouse
 
 Source: `crates/hidpp`.

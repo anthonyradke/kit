@@ -47,6 +47,7 @@
     configPath: "C:\\Users\\you\\AppData\\Roaming\\com.anthonyradke.kit\\headset.json",
   };
   // NK65 keymap: 4 layers x 5 rows x 15 cols.
+  H.config.presets[1].bands = structuredClone(bands);
   const km = new Array(4 * 75).fill(1);
   const set = (l, r, c, v) => (km[(l * 5 + r) * 15 + c] = v);
   const row0 = [0x29, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2d, 0x2e, 0x2a, 0x49];
@@ -57,7 +58,8 @@
   [0xe0, 0xe3, 0xe2, 0, 0, 0, 0x2c, 0, 0, 0xe6, 0x5221, 0xe4, 0x50, 0x51, 0x4f].forEach((v, c) => set(0, 4, c, v));
   for (let c = 1; c <= 12; c++) set(1, 0, c, 0x39 + c);
   set(1, 0, 0, 0x35); set(1, 0, 13, 0x4c); set(1, 1, 1, 0x7e00); set(1, 1, 2, 0x7e01); set(1, 1, 3, 0x7e02); set(1, 2, 1, 0xa8); set(1, 2, 2, 0xaa); set(1, 2, 3, 0xa9); set(1, 2, 4, 0xae);
-  set(0, 0, 14, 0x7701);
+  set(0, 0, 14, fw === "old" ? 0x5f13 : 0x7701);
+  if (fw === "old") set(0, 4, 10, 0x5101);
   const nkMacros = Array.from({ length: 16 }, () => []);
   nkMacros[0] = [{ type: "text", text: "gg wp" }, { type: "tap", code: 0x28 }];
   nkMacros[1] = [{ type: "down", code: 0xe0 }, { type: "tap", code: 0x06 }, { type: "up", code: 0xe0 }];
@@ -75,6 +77,7 @@
     configPath: "C:\\Users\\you\\AppData\\Roaming\\com.anthonyradke.kit\\keyboard.json",
   };
   let A = {
+    loadouts: [],
     setupDone: !q.get("setup"),
     mouse: { color },
     keyboard: kb === "none" ? null : { model: kb === "proxtkl" ? "proxtkl" : "nk65", color: kb === "proxtkl" ? "black" : "white" },
@@ -127,8 +130,29 @@
       const p = K.config.profiles.find((x) => x.id === profile);
       for (const [i, code] of keys) p.keymap[i] = code;
     },
-    activate_profile: ({ id }) => ((M.config.active = id), M),
+    activate_profile: ({ id }) => {
+      const p = M.config.profiles.find((p) => p.id === id);
+      M.config.active = id;
+      M.dpiStage = p.dpiIndex;
+      Object.assign(M.device, { dpi: p.dpiStages[p.dpiIndex], rate: p.reportRate });
+      return M;
+    },
+    activate_loadout: ({ id }) => {
+      const item = A.loadouts.find((l) => l.id === id);
+      if (item.mouse && item.mouse !== M.config.active) emit("mouse-state", handlers.activate_profile({ id: item.mouse }));
+      if (item.keys && item.keys !== K.config.activeProfile) emit("keyboard-state", handlers.activate_key_profile({ id: item.keys }));
+      if (item.lighting && item.lighting !== K.config.active) emit("keyboard-state", handlers.activate_lighting({ id: item.lighting }));
+      if (item.headset && item.headset !== H.config.active) emit("headset-state", handlers.activate_preset({ id: item.headset }));
+    },
+    stop_recording: () => [],
+    check_update: () => handlers.update_state(),
     activate_preset: ({ id }) => ((H.config.active = id), H),
+    select_dpi_stage: ({ profile, stage }) => {
+      if (profile !== M.config.active) throw new Error("Profile changed");
+      M.dpiStage = stage;
+      M.device.dpi = M.config.profiles.find((p) => p.id === profile).dpiStages[stage];
+      emit("mouse-state", M);
+    },
     settings_export: ({ fileName }) => `C:\\Users\\you\\Documents\\${fileName}`,
     settings_open: () => {
       const model = q.get("import") === "tkl" ? "proxtkl" : "nk65";
@@ -142,8 +166,8 @@
     settings_problems: () => (q.get("problems") ? ["mouse.json wasn't valid (expected value at line 1 column 1), so kit started with defaults. The old file is kept as mouse.json.1762900000.bak."] : []),
   };
   window.__TAURI__ = {
-    core: { invoke: async (cmd, args) => (handlers[cmd] ? structuredClone(await handlers[cmd](args || {})) : undefined) },
+    core: { invoke: async (cmd, args) => (handlers[cmd] ? structuredClone(await handlers[cmd](structuredClone(args || {}))) : undefined) },
     event: { listen: async (name, fn) => ((listeners[name] ||= []).push(fn), () => {}) },
-    window: { getCurrentWindow: () => ({ minimize() {}, close() {}, toggleMaximize() {}, isMaximized: async () => false, isFullscreen: async () => false, setFullscreen() {}, onResized() {} }) },
+    window: { getCurrentWindow: () => ({ minimize() {}, close() {}, toggleMaximize() {}, isMaximized: async () => false, isFullscreen: async () => false, setFullscreen() {}, onResized() {}, onCloseRequested() {} }) },
   };
 })();

@@ -81,6 +81,12 @@ pub struct Status {
     pub error: Option<String>,
 }
 
+impl Status {
+    pub fn firmware_pending(&self) -> bool {
+        self.flashing || self.restore.is_some()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum MacroStep {
@@ -384,9 +390,19 @@ impl Worker {
 
     fn publish(&self) {
         let shared = self.app.state::<Shared>();
-        *shared.status.lock().unwrap() = self.status.clone();
+        let firmware_changed = {
+            let mut status = shared.status.lock().unwrap();
+            let changed = status.firmware_pending() != self.status.firmware_pending();
+            *status = self.status.clone();
+            changed
+        };
         let _ = self.app.emit("keyboard", &self.status);
-        crate::tray::refresh_status(&self.app);
+        if firmware_changed {
+            // Loadouts that change this keyboard become available again after restore.
+            crate::tray::refresh(&self.app);
+        } else {
+            crate::tray::refresh_status(&self.app);
+        }
     }
 
     fn apply(&mut self) {

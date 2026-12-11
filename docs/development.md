@@ -21,7 +21,9 @@ cargo run -p headset-probe -- kit-dll target/release/kit_apo.dll out   # kit's E
 ```
 
 `scripts/ui-preview.sh` serves the UI in a normal browser against a fake backend (`scripts/ui-mock.js`), for UI work
-on a machine without the devices.
+on a machine without the devices. With Edge and the Python Playwright package installed, run
+`python scripts/ui-smoke.py` to check the window at its minimum size. It loads the bundled files in an isolated
+browser context with mock devices, no network access and no changes to the installed app.
 
 Releases are built by GitHub Actions (`.github/workflows/release.yml`). `scripts/release.sh X.Y.Z` takes the list in
 `UNRELEASED.md` as the release notes, bumps the version, tags and pushes; CI builds, signs and publishes the

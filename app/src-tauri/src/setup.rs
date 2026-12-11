@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::keyboard::config::Model;
+use crate::loadout::Loadout;
 use crate::{headset, keyboard, mouse, tray};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -20,6 +21,8 @@ pub struct AppConfig {
     pub headset: Option<Product>,
     /// No battery levels on the taskbar (see `taskbar.rs`).
     pub hide_taskbar_battery: bool,
+    /// Saved combinations of this PC's profiles and presets.
+    pub loadouts: Vec<Loadout>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,11 +64,9 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     } else {
         // Before setup existed kit was the white mouse and headset; offer those.
         AppConfig {
-            setup_done: false,
             mouse: dir.join("mouse.json").exists().then(Product::default),
             headset: dir.join("headset.json").exists().then(Product::default),
-            keyboard: None,
-            hide_taskbar_battery: false,
+            ..AppConfig::default()
         }
     };
     app.manage(Shared { config: Mutex::new(normalized(config)), path });
@@ -91,6 +92,17 @@ fn normalized(mut c: AppConfig) -> AppConfig {
             Model::ProXTkl => "black".into(),
         };
     }
+    let mut ids = std::collections::HashSet::new();
+    for loadout in &mut c.loadouts {
+        if !crate::store::valid_id(&loadout.id) || !ids.insert(loadout.id.clone()) {
+            loadout.id = mouse::config::new_id();
+            ids.insert(loadout.id.clone());
+        }
+        loadout.name.retain(|c| !c.is_control());
+        if loadout.name.trim().is_empty() {
+            loadout.name = "Untitled".into();
+        }
+    }
     c
 }
 
@@ -99,7 +111,7 @@ pub fn get(app: &AppHandle) -> AppConfig {
 }
 
 pub fn keyboard_model(app: &AppHandle) -> Option<Model> {
-    get(app).keyboard.map(|k| k.model)
+    app.state::<Shared>().config.lock().unwrap().keyboard.as_ref().map(|k| k.model)
 }
 
 #[tauri::command]

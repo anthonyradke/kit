@@ -33,9 +33,14 @@ pub fn mouse_state(app: AppHandle) -> UiState {
 }
 
 #[tauri::command]
-pub fn mouse_save(app: AppHandle, config: Config) -> UiState {
-    state::update_config(&app, config);
-    state::ui_state(&app)
+pub fn mouse_save(app: AppHandle, config: Config) -> Result<UiState, String> {
+    state::update_config(&app, config)?;
+    Ok(state::ui_state(&app))
+}
+
+#[tauri::command]
+pub fn select_dpi_stage(app: AppHandle, profile: String, stage: usize) -> Result<(), String> {
+    state::select_stage(&app, &profile, stage)
 }
 
 #[tauri::command]

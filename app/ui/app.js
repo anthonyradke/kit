@@ -10,19 +10,30 @@ const PAGES = {
 };
 const DEVICE_ORDER = ["mouse", "keyboard", "headset"];
 const devices = () => DEVICE_ORDER.filter((d) => A[d]);
+const SETTINGS_TABS = [["general", "General"], ["appearance", "Appearance"], ["backup", "Backup"], ["diagnostics", "Diagnostics"]];
 
 let autostart = false;
 // Settings files kit couldn't use when it started (it kept them aside and used defaults).
 let settingsProblems = [];
 let upd = { current: "", available: null, notes: null, checking: false, checked: false, progress: null, error: null };
 // Which page is open; remembered across window closes (the webview is destroyed on close).
-const view = { page: "home", mouse: "profiles", keyboard: "keys", headset: "sound", ...JSON.parse(localStorage.getItem("kit.view") || "{}") };
+const view = { page: "home", mouse: "profiles", keyboard: "keys", headset: "sound", settings: "general", ...JSON.parse(localStorage.getItem("kit.view") || "{}") };
 // A remembered tab that no longer exists (the headset's Surround) opens the first one.
 for (const [d, p] of Object.entries(PAGES)) if (!p.tabs.some(([id]) => id === view[d])) view[d] = p.tabs[0][0];
 
 function go(page, tab) {
+  if ($("#picker").open) $("#picker").close();
   if (view.page === "mouse" && (page !== "mouse" || tab !== view.mouse)) leaveMouse();
   if (view.page === "keyboard") leaveKeyboard();
+  if (lightSlider) {
+    lightSlider = null;
+    keyboardSaver.save(0);
+  }
+  if (toneSlider) {
+    toneSlider = null;
+    cancelPreview();
+    headsetSaver.save(0);
+  }
   if (view.page === "keyboard" && view.keyboard === "macros") leaveMouse();
   const wasMic = onMicPage();
   view.page = page;
@@ -30,6 +41,7 @@ function go(page, tab) {
   if (wasMic && !onMicPage()) leaveMic();
   localStorage.setItem("kit.view", JSON.stringify({ page: view.page, mouse: view.mouse, keyboard: view.keyboard, headset: view.headset }));
   render();
+  $(".strip .sel")?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 // ---------- chrome ----------
@@ -51,7 +63,9 @@ function render() {
   renderTitle();
   morph($("#main"), pageHtml());
   watchGraph();
+  if (view.page === "keyboard" && view.keyboard === "lighting") watchLighting();
   flashChangedCells();
+  refreshPicker();
 }
 
 function pageHtml() {
@@ -71,8 +85,9 @@ function pageHtml() {
 
 function renderTitle() {
   const p = PAGES[view.page];
-  morph($("#tb-title"), p ? esc(p.title()) : view.page === "settings" ? "Settings" : "");
-  const tabs = p ? p.tabs.map(([id, label]) => `<button class="tab ${view[view.page] === id ? "on" : ""}" data-act="${view.page}-tab" data-tab="${id}">${label}</button>`).join("") : "";
+  morph($("#tb-title"), p ? esc(p.title()) : view.page === "settings" ? "Settings" : "Home");
+  const sections = view.page === "settings" ? SETTINGS_TABS : p?.tabs || [];
+  const tabs = sections.map(([id, label]) => `<button class="tab ${view[view.page] === id ? "on" : ""}" ${view[view.page] === id ? 'aria-current="page"' : ""} data-act="go" data-page="${view.page}" data-tab="${id}">${label}</button>`).join("");
   morph($("#tabs"), tabs);
 }
 
@@ -108,22 +123,22 @@ function renderUpdate() {
 }
 
 function renderRail() {
-  const bat = (b) => (b == null ? "" : `<span class="ri-bat ${b <= 15 ? "low" : ""}">${b}%</span>`);
+  const bat = ({ battery: b, connected, charging }) => (!connected || b == null ? "" : `<span class="ri-bat ${b <= 15 && !charging ? "low" : ""}">${charging ? icons.bolt : ""}${b}%</span>`);
   const pip = (s) => `<span class="pip ${statusLevel(s)}"></span>`;
   const item = (page, inner, label) =>
     `<button class="rail-item ${view.page === page ? "on" : ""}" data-act="go" data-page="${page}" title="${label}" aria-label="${label}" ${view.page === page ? 'aria-current="page"' : ""}>${inner}</button>`;
   const dev = {
     mouse: () => {
       const d = M.device;
-      return item("mouse", `${pip(mouseStatus())}<img src="${productImg("mouse")}" alt="" />${bat(d.connected ? d.battery : null) || '<span class="ri-label">Mouse</span>'}`, PRODUCTS.mouse.name);
+      return item("mouse", `${pip(mouseStatus())}<img src="${productImg("mouse")}" alt="" />${bat(d) || '<span class="ri-label">Mouse</span>'}`, PRODUCTS.mouse.name);
     },
     keyboard: () => {
       const s = kst();
-      return item("keyboard", `${pip(keyStatus())}<img class="wide" src="${productImg("keyboard")}" alt="" />${bat(s.connected ? s.battery : null) || '<span class="ri-label">Keyboard</span>'}`, keyboardName());
+      return item("keyboard", `${pip(keyStatus())}<img class="wide" src="${productImg("keyboard")}" alt="" />${bat(s) || '<span class="ri-label">Keyboard</span>'}`, keyboardName());
     },
     headset: () => {
       const h = H.headset;
-      return item("headset", `${pip(headsetStatus())}<img src="${productImg("headset")}" alt="" />${bat(h.connected ? h.battery : null) || '<span class="ri-label">Headset</span>'}`, PRODUCTS.headset.name);
+      return item("headset", `${pip(headsetStatus())}<img src="${productImg("headset")}" alt="" />${bat(h) || '<span class="ri-label">Headset</span>'}`, PRODUCTS.headset.name);
     },
   };
   morph(
@@ -132,61 +147,6 @@ function renderRail() {
       devices().map((d) => dev[d]()).join("") +
       `<div class="rail-foot">${item("settings", `${upd.available ? '<span class="pip warn"></span>' : ""}${icons.gear}<span class="ri-label">Settings</span>`, "Settings")}</div>`,
   );
-}
-
-// ---------- home ----------
-
-function homePage() {
-  const list = devices();
-  // Three devices share the width, so their plates fold to two columns.
-  const cols = list.length > 2 ? 2 : 4;
-  const sections = list.map((d) => homeDevice(d, cols)).join("");
-  const empty = list.length
-    ? ""
-    : `<section class="dev"><div class="empty"><b>No devices picked</b>Choose which devices are on this PC in Settings.<br><button class="btn" data-act="go" data-page="settings">Open settings</button></div></section>`;
-  return `<div class="page home" data-key="home" style="--n:${Math.max(1, list.length)}">${sections}${empty}</div>`;
-}
-
-function homeDevice(d, cols) {
-  if (d === "mouse") {
-    const p = mcfg().profiles.find((q) => q.id === mcfg().active) || mcfg().profiles[0];
-    const sideVal = (side) => esc(actionSummary(p, side));
-    const cells = [
-      ...mousePlateCells(p, "m-"),
-      cell("m-profile", "Profile", esc(p.name), { span: 2, cls: "text" }),
-      cell("m-side", "Side buttons", `${sideVal("back")} <small>/</small> ${sideVal("forward")}`, { span: 2, cls: "text" }),
-    ];
-    return devColumn("mouse", productImg("mouse"), PRODUCTS.mouse.name, cells, mouseStatus().hint, `
-      <button class="btn" data-act="go" data-page="mouse" data-tab="profiles">Open mouse</button>
-      <button class="btn quiet" data-act="go" data-page="mouse" data-tab="macros">Macros</button>`, cols);
-  }
-  if (d === "keyboard") {
-    return devColumn("keyboard", productImg("keyboard"), keyboardName(), keyboardPlateCells(), keyStatus().hint, `
-      <button class="btn" data-act="go" data-page="keyboard" data-tab="keys">Open keyboard</button>
-      <button class="btn quiet" data-act="go" data-page="keyboard" data-tab="lighting">Lighting</button>`, cols, A.keyboard?.model || "nk65");
-  }
-  const h = H.headset;
-  const cells = [
-    statusCellH("h-status"),
-    battery("h-bat", h.connected ? h.battery : null, h.charging),
-    micCell("h-mic"),
-    cell("h-side", "Sidetone", hcfg().headset.sidetone || "Off", { cls: hcfg().headset.sidetone ? "" : "text dim" }),
-    cell("h-preset", "EQ preset · on headset", esc(preset().name), { span: 2, cls: "text" }),
-    defaultCell("h-default", 2),
-  ];
-  const second = H.audio.output && !H.audio.headsetIsDefault ? `<button class="btn quiet" data-act="use-headset">Use as Windows default</button>` : `<button class="btn quiet" data-act="go" data-page="headset" data-tab="mic">Mic</button>`;
-  return devColumn("headset", productImg("headset"), PRODUCTS.headset.name, cells, headsetStatus().hint, `
-    <button class="btn" data-act="go" data-page="headset" data-tab="sound">Open headset</button>${second}`, cols);
-}
-
-function devColumn(page, img, name, cells, hint, actions, cols, shot = page) {
-  return `<section class="dev">
-    <div class="stage" data-act="go" data-page="${page}"><div class="shot shot-${shot}"><img src="${img}" alt="${esc(name)}" /></div></div>
-    <h2 class="dev-name">${esc(name)}</h2>
-    ${plate(cells, cols)}
-    <p class="hint dev-hint">${hint || ""}</p>
-    <div class="dev-actions">${actions}</div>
-  </section>`;
 }
 
 // ---------- first-run setup ----------
@@ -347,6 +307,7 @@ function startSetup() {
 async function finishSetup() {
   const d = setupDraft();
   const config = {
+    ...A,
     setupDone: true,
     mouse: d.mouse ? { color: d.mouseColor } : null,
     keyboard: d.keyboard ? { model: d.keyboardModel, color: "white" } : null,
@@ -354,6 +315,8 @@ async function finishSetup() {
     hideTaskbarBattery: !!A.hideTaskbarBattery,
   };
   try {
+    if (!(await flushSaves())) return;
+    if (config.keyboard?.model !== A.keyboard?.model) lightingHistory.clear();
     A = await invoke("app_save", { config });
   } catch (err) {
     toast(`Couldn't save: ${err}`);
@@ -362,18 +325,25 @@ async function finishSetup() {
   if (setup.autostart !== autostart) autostart = await invoke("set_autostart", { enabled: setup.autostart }).catch(() => autostart);
   K = await invoke("keyboard_state");
   setup.draft = null;
-  view.page = "home";
-  render();
+  go("home");
 }
 
 // ---------- settings ----------
 
 function settingsPage() {
-  const deviceRow = (dev, name, detail) =>
-    `<div class="dev-line"><span class="cap">${dev}</span>${detail ? `<span>${esc(name)}</span><span class="muted">${esc(detail)}</span>` : `<span class="muted">Not on this PC</span>`}</div>`;
+  const section = SETTINGS_TABS.find(([id]) => id === view.settings) || SETTINGS_TABS[0];
+  const body = { general: generalSettings, appearance: themePicker, backup: backupSettings, diagnostics: diagnosticsSettings };
+  return `<div class="page fpage settings" data-key="settings-${section[0]}"><div class="fpage-inner">
+    <h1 class="h1">${section[1]}</h1>${body[section[0]]()}
+    </div></div>`;
+}
+
+function generalSettings() {
+  const deviceRow = (dev, name, detail) => `<div class="dev-line">
+    ${detail ? `<img src="${productImg(dev)}" alt=""><span>${esc(name)}</span><span class="muted">${esc(detail)}</span>`
+      : `<span class="muted">${cap(dev)} disabled</span>`}</div>`;
   const cap = (c) => (c ? c[0].toUpperCase() + c.slice(1) : "");
-  return `<div class="page fpage" data-key="settings"><div class="fpage-inner">
-    <h1 class="h1">Settings</h1>
+  return `${settingsProblems.map((p) => `<p class="hint warn">${esc(p)}</p>`).join("")}
     ${updateRow()}
     <div class="row">
       <div><div class="rtitle">Launch at startup</div><p class="hint">Start kit in the tray when you sign in to Windows.</p></div>
@@ -384,20 +354,23 @@ function settingsPage() {
       <label class="switch"><input type="checkbox" data-field="taskbar-battery" ${A.hideTaskbarBattery ? "" : "checked"} aria-label="Battery on the taskbar" /><span></span></label>
     </div>
 
-    <h2 class="h2">Theme</h2>
-    ${themePicker()}
-
     <h2 class="h2">Devices</h2>
     <div class="row col">
-      ${deviceRow("Mouse", PRODUCTS.mouse.name, A.mouse && cap(A.mouse.color))}
-      ${deviceRow("Keyboard", A.keyboard ? keyboardName(true) : "", A.keyboard && (A.keyboard.model === "nk65" ? "VIA firmware" : "LIGHTSPEED"))}
-      ${deviceRow("Headset", PRODUCTS.headset.name, A.headset && cap(A.headset.color))}
+      ${deviceRow("mouse", PRODUCTS.mouse.name, A.mouse && cap(A.mouse.color))}
+      ${deviceRow("keyboard", A.keyboard ? keyboardName(true) : "", A.keyboard && (A.keyboard.model === "nk65" ? "VIA firmware" : "LIGHTSPEED"))}
+      ${deviceRow("headset", PRODUCTS.headset.name, A.headset && cap(A.headset.color))}
       <div><button class="btn quiet" data-act="setup-again">Change devices…</button></div>
     </div>
+    <h2 class="h2">Shortcuts</h2>
+    <div class="row"><div class="rtitle">Quick switch</div>${hotkeyHtml("Ctrl+K")}</div>
+    <div class="row"><div class="rtitle">Undo and redo in Sound, Lighting and Macros</div><div class="inline">${hotkeyHtml("Ctrl+Z")} ${hotkeyHtml("Ctrl+Shift+Z")}</div></div>
+    <div class="row"><div class="rtitle">Full screen</div>${hotkeyHtml("F11")}</div>
+    <p class="hint">Closing the window keeps kit running. Choose Quit in the tray menu to exit.</p>`;
+}
 
-    <h2 class="h2">Backup</h2>
-    <div class="row">
-      <div><div class="rtitle">Export settings</div><p class="hint">Save your profiles, macros, keymaps, lighting and EQ presets to one file.</p></div>
+function backupSettings() {
+  return `<div class="row">
+      <div><div class="rtitle">Export settings</div><p class="hint">Save profiles, macros, keymaps, lighting and EQ presets to one file. Your loadouts, theme and device choices stay on this PC.</p></div>
       <button class="btn quiet" data-act="settings-export">Export…</button>
     </div>
     <div class="row">
@@ -411,13 +384,11 @@ function settingsPage() {
       <dt>Mouse and macros</dt><dd class="path">${esc(M.configPath)}</dd>
       <dt>Keyboard</dt><dd class="path">${esc(K.configPath)}</dd>
       <dt>Headset</dt><dd class="path">${esc(H.configPath)}</dd>
-    </dl>
-    ${settingsProblems.map((p) => `<p class="hint warn">${esc(p)}</p>`).join("")}
+    </dl>`;
+}
 
-    ${A.headset ? audioEffectsSection() : ""}
-
-    <h2 class="h2">Diagnostics</h2>
-    <div class="row">
+function diagnosticsSettings() {
+  return `<div class="row">
       <div><div class="rtitle">Save diagnostics</div><p class="hint">One text file to send along with a problem: versions, what kit sees of each device and of Windows audio, your settings and the end of kit's log. Nothing is sent anywhere by kit.</p></div>
       <button class="btn quiet" data-act="diagnostics-export">Save…</button>
     </div>
@@ -426,9 +397,7 @@ function settingsPage() {
       <button class="btn quiet" data-act="open-log-folder">Open</button>
     </div>
 
-    <h2 class="h2">About</h2>
-    <p class="hint">Closing this window keeps kit running in the tray; use Quit in the tray menu to exit. Keep Logitech G HUB, SteelSeries GG and VIA closed: they fight kit for the same devices.</p>
-  </div></div>`;
+    ${A.headset ? audioEffectsSection() : ""}`;
 }
 
 // ---------- audio effects ----------
@@ -508,7 +477,7 @@ function importPanel() {
 }
 
 // What a save is still holding back has to reach the backend before it reads its settings.
-const flushSaves = () => Promise.all([mouseSaver.flush(), keyboardSaver.flush(), headsetSaver.flush()]);
+const flushSaves = async () => (await Promise.all([mouseSaver.flush(), keyboardSaver.flush(), headsetSaver.flush()])).every(Boolean);
 
 const THEMES = [
   ["graphite", "Graphite", "Warm graphite and label ink"],
@@ -533,7 +502,7 @@ function themePicker() {
       <span class="theme-name">${name}</span>
       <span class="theme-about">${about}</span>
     </button>`;
-  return `<div class="row col"><div class="themes">${THEMES.map(card).join("")}</div></div>`;
+  return `<div class="row col"><div class="rtitle">Theme</div><div class="themes">${THEMES.map(card).join("")}</div></div>`;
 }
 
 // Release notes arrive as the "- " lines of UNRELEASED.md.
@@ -581,6 +550,7 @@ Object.assign(handlers, {
     appWindow.close();
   },
   go(el) {
+    if (el.dataset.page === "settings" && !el.dataset.tab && upd.available) view.settings = "general";
     go(el.dataset.page, el.dataset.tab);
   },
   "set-theme"(el) {
@@ -610,6 +580,7 @@ Object.assign(handlers, {
     else toast("kit is up to date");
   },
   async "install-update"() {
+    if (!(await flushSaves())) return;
     try {
       await invoke("install_update");
     } catch (err) {
@@ -617,7 +588,7 @@ Object.assign(handlers, {
     }
   },
   async "settings-export"() {
-    await flushSaves();
+    if (!(await flushSaves())) return;
     const today = new Date().toLocaleDateString("sv"); // ISO-style, in local time
     try {
       const path = await invoke("settings_export", { fileName: `kit-settings-${today}.json` });
@@ -627,7 +598,7 @@ Object.assign(handlers, {
     }
   },
   async "diagnostics-export"() {
-    await flushSaves();
+    if (!(await flushSaves())) return;
     const today = new Date().toLocaleDateString("sv");
     try {
       const path = await invoke("diagnostics_export", { fileName: `kit-diagnostics-${today}.txt` });
@@ -652,8 +623,16 @@ Object.assign(handlers, {
   async "settings-import"(el) {
     imp.busy = true;
     render();
-    await flushSaves();
+    if (!(await flushSaves())) {
+      imp.busy = false;
+      render();
+      return;
+    }
     const { info, mouse, keyboard, headset } = imp;
+    // An import can replace one device before another device fails to save.
+    if (mouse) macroHistory.clear();
+    if (keyboard) lightingHistory.clear();
+    if (headset) eqHistory.clear();
     try {
       await invoke("settings_import", { path: info.path, mouse, keyboard, headset, replace: !!el.dataset.replace });
       imp = null;
@@ -768,6 +747,9 @@ document.addEventListener("input", (e) => {
 });
 
 document.addEventListener("change", (e) => {
+  // Removing a focused editor can synchronously fire change on its old input.
+  // Its value belongs to the previous preset and must not edit the new one.
+  if (patching) return;
   const fn = changeFields[e.target.dataset.field];
   if (fn) fn(e.target);
 });
@@ -778,18 +760,60 @@ document.addEventListener("keyup", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
+  if ($("#picker").open) return pickerKeydown(e);
   if (captureKeycode(e)) return;
+  if (forwardKey(e, true)) return;
+  if (captureHotkey(e)) return;
+  if (A?.setupDone && e.ctrlKey && !e.altKey && !e.shiftKey && e.code === "KeyK") {
+    e.preventDefault();
+    if (!e.repeat) handlers["quick-open"]();
+    return;
+  }
+  if (e.ctrlKey && !e.altKey && ["KeyZ", "KeyY"].includes(e.code) && !e.target.matches("input:not([type=range], [type=checkbox]), textarea, [contenteditable]")) {
+    const direction = e.code === "KeyY" || e.shiftKey ? "redo" : "undo";
+    const action = document.querySelector(`.history [data-act$="-${direction}"]`);
+    if (action) {
+      e.preventDefault();
+      action.click();
+      return;
+    }
+  }
   if (e.key === "F11" && !e.repeat) {
     e.preventDefault();
     appWindow.isFullscreen().then((f) => appWindow.setFullscreen(!f));
     return;
   }
-  if (forwardKey(e, true)) return;
-  if (captureHotkey(e)) return;
   if (e.key === "Enter" && e.target.matches("input")) e.target.blur();
 });
 
 // ---------- window ----------
+
+// Alt+F4 and the title bar both destroy the webview after this callback.
+appWindow.onCloseRequested(async (event) => {
+  if (document.activeElement?.matches("input")) document.activeElement.blur();
+  if (recording) await stopRecording();
+  if (drag) endDrag();
+  if (toneSlider) {
+    cancelPreview();
+    headsetSaver.save(0);
+  }
+  if (lightSlider) keyboardSaver.save(0);
+  if (!(await flushSaves())) {
+    event.preventDefault();
+    showPicker("editor", `<header><h2 id="picker-title">Some changes couldn’t be saved</h2></header>
+      <p class="hint">Keep the window open to retry your changes, or close and lose unsaved edits.</p>
+      <footer><button class="btn quiet" data-act="discard-close">Close without saving</button>
+      <button class="btn" data-act="picker-close">Keep editing</button></footer>`);
+  }
+});
+handlers["discard-close"] = () => appWindow.destroy();
+
+document.addEventListener("wheel", (e) => {
+  const strip = e.target.closest(".strip");
+  if (!strip || strip.scrollWidth <= strip.clientWidth || e.deltaX || e.ctrlKey) return;
+  strip.scrollLeft += e.deltaY;
+  e.preventDefault();
+}, { passive: false });
 
 // The maximize button swaps to a restore icon while the window fills the screen
 // (maximized, or fullscreen with F11).

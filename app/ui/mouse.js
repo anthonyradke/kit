@@ -43,7 +43,7 @@ function mouseStatus() {
   if (d.connected) return { text: "Connected", live: true };
   if (d.present) return { text: "Asleep", hint: "Move the mouse to wake it" };
   if (!d.error) return { text: "Searching" };
-  return { text: "Receiver not found", hint: "Is G HUB still running?", bad: true };
+  return { text: "Not found", hint: "Check the receiver and close G HUB.", bad: true };
 }
 
 function statusCell(key, s) {
@@ -69,7 +69,7 @@ function actionSummary(p, side) {
   }
 }
 
-// The plate shown on the home screen and at the top of the mouse page.
+// The status and settings at the top of the mouse page.
 function mousePlateCells(p, prefix) {
   const d = M.device;
   const active = mcfg().profiles.find((q) => q.id === mcfg().active) || mcfg().profiles[0];
@@ -79,7 +79,7 @@ function mousePlateCells(p, prefix) {
   const dim = live ? "" : "dim";
   return [
     statusCell(`${prefix}status`, mouseStatus()),
-    battery(`${prefix}bat`, d.battery, d.charging),
+    battery(`${prefix}bat`, d.connected ? d.battery : null, d.charging),
     cell(`${prefix}dpi`, live ? "Sensitivity · live" : "Sensitivity", `${dpi}<small>DPI</small>`, { cls: dim }),
     cell(`${prefix}rate`, "Report rate", `${rate}<small>Hz</small>`, { cls: dim }),
   ];
@@ -300,14 +300,21 @@ function assignment(p, side) {
 
 // ---------- macros page ----------
 
+const macroHistory = editHistory();
+let bulkDelay = 50;
+const actionCount = (steps) => steps.filter((s) => s.type !== "delay").length;
+const actionLabel = (n) => `${n} action${n === 1 ? "" : "s"}`;
+const macroTime = (ms) => ms < 1000 ? `${ms} ms` : `${+(ms / 1000).toFixed(3)} s`;
+
 function macrosPage() {
   const macros = mcfg().macros;
-  if (!mv.macroId && macros.length) mv.macroId = macros[0].id;
+  if (!currentMacro()) mv.macroId = macros[0]?.id ?? null;
+  const locked = recording || keyCapture ? "disabled" : "";
   const list = macros
     .map(
-      (m) => `<button class="mrow ${m.id === mv.macroId ? "sel" : ""}" data-act="macro-open" data-id="${esc(m.id)}">
+      (m) => `<button class="mrow ${m.id === mv.macroId ? "sel" : ""}" data-act="macro-open" data-id="${esc(m.id)}" aria-pressed="${m.id === mv.macroId}" ${locked}>
         <span class="mname">${esc(m.name || "Untitled")}</span>
-        <span class="mmeta">${m.steps.filter((s) => s.type !== "delay").length} actions · ${modeLabel(m.mode)}</span>
+        <span class="mmeta">${actionLabel(actionCount(m.steps))} · ${modeLabel(m.mode)}</span>
       </button>`,
     )
     .join("");
@@ -317,10 +324,10 @@ function macrosPage() {
     : `<div class="empty"><b>No macros yet</b>Record keys and clicks once, then bind the macro to a side button or a keyboard key.<br><button class="btn" data-act="macro-new">${icons.plus}New macro</button></div>`;
   return `<div class="page mpage" data-key="macros">
     <aside class="mlist">
-      <div class="list-head"><span class="sec-title">Macros</span><button class="tbtn" data-act="macro-new">${icons.plus}New</button></div>
+      <div class="list-head"><span class="sec-title">Macros<small>${macros.length}</small></span><button class="tbtn" data-act="macro-new" ${locked}>${icons.plus}New</button></div>
       ${list}
     </aside>
-    <section class="meditor">${editor}</section>
+    <section class="meditor" data-key="${esc(m?.id)}">${editor}</section>
   </div>`;
 }
 
@@ -333,62 +340,71 @@ function macroEditor(m) {
     }
   }
   usedBy.push(...keyboardMacroUses(m.id));
-  const into = recording && recording.macroId !== m.id ? mcfg().macros.find((x) => x.id === recording.macroId) : null;
+  const locked = recording || keyCapture ? "disabled" : "";
   const recBar = recording
-    ? `<div class="rec-bar"><span class="rec-dot"></span><span class="rec-time" id="rec-time">0.0s</span>
-        <span class="grow">${into ? `Recording into "${esc(into.name)}".` : "Recording keys and clicks."} Clicks inside this window are ignored.</span>
-        <button class="tbtn" data-act="rec-stop">${icons.stop}Stop</button></div>`
+    ? `<div class="rec-bar"><span class="rec-dot"></span><span class="rec-time" id="rec-time">${recordingTime()}</span>
+        <span class="grow">Recording keys and clicks. Clicks in kit are ignored.</span>
+        <button class="tbtn" data-act="rec-discard" ${recording.stopping ? "disabled" : ""}>Discard</button>
+        <button class="btn" data-act="rec-stop" ${recording.stopping ? "disabled" : ""}>${icons.stop}Stop</button></div>`
     : "";
   const addKeyListening = keyCapture && keyCapture.kind === "step";
-  const hint = m.mode === "once" ? "Plays each time the button is pressed." : m.mode === "whileHeld" ? "Loops for as long as the button is held." : "First press starts looping, second press stops.";
-  const actions = m.steps.filter((s) => s.type !== "delay").length;
-  const delays = m.steps.filter((s) => s.type === "delay").reduce((t, s) => t + s.ms, 0);
+  const hint = m.mode === "once" ? "Plays on each press" : m.mode === "whileHeld" ? "Loops until you release" : "Press again to stop looping";
+  const actions = actionCount(m.steps);
+  let elapsed = 0;
+  const steps = m.steps.map((s, i) => {
+    const row = stepHtml(s, i, elapsed, i === m.steps.length - 1);
+    if (s.type === "delay") elapsed += s.ms;
+    return row;
+  }).join("");
 
   const playback = {
     span: 2,
-    html: (end) => `<div class="cell span2 ${end}"><div class="cap">Playback</div><div class="seg" style="margin-top:5px">${MODES.map(([v, l]) => `<button class="${m.mode === v ? "on" : ""}" data-act="macro-mode" data-v="${v}">${l}</button>`).join("")}</div></div>`,
+    html: (end) => `<div class="cell span2 ${end}"><div class="cap">Playback</div><div class="seg">${MODES.map(([v, l]) => `<button class="${m.mode === v ? "on" : ""}" data-act="macro-mode" data-v="${v}" aria-pressed="${m.mode === v}" ${locked}>${l}</button>`).join("")}</div></div>`,
   };
   const repeat = {
     span: 1,
-    html: (end) => `<div class="cell ${end}"><div class="cap">Repeat</div>${m.mode === "once" ? `<div class="inline" style="margin-top:4px"><input class="field num" type="number" min="1" max="1000" value="${m.repeat}" data-field="macro-repeat" aria-label="Repeat count" style="width:64px;height:28px" /> times</div>` : `<div class="val text dim">Held or toggled</div>`}</div>`,
+    html: (end) => `<div class="cell ${end}"><div class="cap">Repeat</div>${m.mode === "once" ? `<div class="inline"><input class="field num" type="number" min="1" max="1000" value="${m.repeat}" data-field="macro-repeat" aria-label="Repeat count" ${locked} /> times</div>` : `<div class="val text">Continuous</div>`}</div>`,
   };
 
   return `<div class="canvas-head">
-      <input class="pname" value="${esc(m.name)}" data-field="macro-name" spellcheck="false" aria-label="Macro name" />
+      <input class="pname" value="${esc(m.name)}" data-field="macro-name" spellcheck="false" aria-label="Macro name" placeholder="Untitled" ${locked} />
       <div class="pactions">
-        <button class="btn" data-act="macro-test" ${m.steps.length && !recording ? "" : "disabled"} title="Plays after 2 seconds (as many times as Repeat says), so you can click into the target window">${icons.play}Test</button>
-        <button class="tbtn ${deleting ? "confirm" : "danger"}" data-act="macro-delete">${icons.trash}${deleting ? "Confirm delete" : "Delete"}</button>
+        <button class="btn" data-act="macro-test" ${actions ? locked : "disabled"} title="Plays after 2 seconds so you can switch windows">${icons.play}Test</button>
+        <button class="tbtn" data-act="macro-duplicate" ${locked}>${icons.copy}Duplicate</button>
+        <button class="tbtn ${deleting ? "confirm" : "danger"}" data-act="macro-delete" ${locked}>${icons.trash}${deleting ? "Confirm delete" : "Delete"}</button>
       </div>
     </div>
     ${plate([
       playback,
       repeat,
-      cell("len", "Length", `${actions}<small>actions</small> ${delays ? `${(delays / 1000).toFixed(2)}<small>s</small>` : ""}`),
-      cell("used", "Bound to", usedBy.length ? esc(usedBy.join(", ")) : "Not bound to a button", { span: 2, cls: `text ${usedBy.length ? "" : "dim"}` }),
-      cell("hint", "Behaviour", hint, { span: 2, cls: "text" }),
+      cell("len", "Delay per pass", macroTime(elapsed)),
+      cell("used", "Bound to", usedBy.length ? `<span title="${esc(usedBy.join(", "))}">${esc(usedBy.join(", "))}</span>` : "Unassigned", { span: 2, cls: "text" }),
+      cell("hint", "Behavior", hint, { span: 2, cls: "text" }),
     ])}
 
     <div class="steps-head">
-      <span class="sec-title">Steps<small>${actions} actions${m.steps.length > actions ? `, ${m.steps.length - actions} delays` : ""}</small></span>
-      <div class="tools">
-        ${recording ? "" : `<button class="tbtn rec" data-act="rec-start"><span class="rdot"></span>${m.steps.length ? "Re-record" : "Record"}</button>`}
-        ${recording ? "" : `<button class="tbtn" data-act="step-add-key">${icons.key}${addKeyListening ? "Press a key…" : "Add key"}</button>`}
-        <button class="tbtn" data-act="step-add-delay">${icons.clock}Add delay</button>
+      <span class="sec-title">Steps<small>${actionLabel(actions)}</small></span>
+      ${recording ? "" : `<div class="tools">
+        ${addKeyListening ? "" : macroHistory.buttons(m.id, "macro")}
         <span class="sep"></span>
-        <span class="inline">Every delay <input class="field num" type="number" min="0" value="50" id="all-delays" aria-label="Delay in milliseconds" /> ms</span>
-        <button class="tbtn" data-act="delays-set">Apply</button>
-        <button class="tbtn" data-act="delays-clear">Remove delays</button>
-      </div>
+        <button class="tbtn rec" data-act="rec-start" ${locked}><span class="rdot"></span>${m.steps.length ? "Re-record" : "Record"}</button>
+        <button class="tbtn" data-act="step-add-key" title="${addKeyListening ? "Click again to cancel" : "Capture a key or combination"}">${icons.key}${addKeyListening ? "Press a key…" : "Add key"}</button>
+        <button class="tbtn" data-act="step-add-delay" ${locked}>${icons.clock}Add delay</button>
+      </div>`}
     </div>
-    ${recBar}
-    <div class="steps">${m.steps.map(stepHtml).join("") || `<div class="empty">No steps yet. Record your keys and clicks, or add them one by one.</div>`}</div>`;
+    ${recBar || `<div class="tools delay-tools">
+      <label class="inline">Delay between actions <input class="field num" type="number" min="0" max="${MAX_DELAY}" value="${bulkDelay}" id="all-delays" data-field="bulk-delay" ${locked} /> ms</label>
+      <button class="tbtn" data-act="delays-set" ${actions > 1 ? locked : "disabled"}>Apply to all</button>
+      <button class="tbtn" data-act="delays-clear" ${m.steps.length > actions ? locked : "disabled"}>Remove delays</button>
+    </div>`}
+    <fieldset class="steps" aria-label="Macro steps" ${locked}>${steps || `<div class="empty"><b>No steps yet</b>Record keys and clicks or add a key to begin.</div>`}</fieldset>`;
 }
 
-function stepHtml(s, i) {
+function stepHtml(s, i, elapsed, last) {
   let body;
   const arrow = (down) => `<span class="arrow ${down ? "down" : "up"}" title="${down ? "Press" : "Release"}">${down ? icons.down : icons.up}</span>`;
   if (s.type === "delay") {
-    body = `${icons.clock}<span>Wait</span><input class="field num" type="number" min="0" value="${s.ms}" data-field="step-ms" data-i="${i}" aria-label="Wait in milliseconds" /><span>ms</span>`;
+    body = `${icons.clock}<span>Wait</span><input class="field num" type="number" min="0" max="${MAX_DELAY}" value="${s.ms}" data-field="step-ms" data-i="${i}" aria-label="Wait in milliseconds" /><span>ms</span>`;
   } else if (s.type === "key") {
     body = `${arrow(s.down)}<kbd>${esc(s.key.name)}</kbd><span class="muted">${s.down ? "press" : "release"}</span>`;
   } else {
@@ -396,10 +412,11 @@ function stepHtml(s, i) {
   }
   return `<div class="step ${s.type}">
     <span class="step-idx">${i + 1}</span>
+    <span class="step-time" title="Elapsed delay before this step">${macroTime(elapsed)}</span>
     <span class="step-kind">${body}</span>
     <div class="step-tools">
-      <button data-act="step-up" data-i="${i}" title="Move up" aria-label="Move step up">${icons.up}</button>
-      <button data-act="step-down" data-i="${i}" title="Move down" aria-label="Move step down">${icons.down}</button>
+      <button data-act="step-up" data-i="${i}" title="Move up" aria-label="Move step up" ${i ? "" : "disabled"}>${icons.up}</button>
+      <button data-act="step-down" data-i="${i}" title="Move down" aria-label="Move step down" ${last ? "disabled" : ""}>${icons.down}</button>
       <button class="del" data-act="step-del" data-i="${i}" title="Remove" aria-label="Remove step">${icons.x}</button>
     </div>
   </div>`;
@@ -414,9 +431,9 @@ function mouseDevicePage() {
     <h1 class="h1">${PRODUCTS.mouse.name}</h1>
     ${plate([
       statusCell("status", s),
-      battery("bat", d.battery, d.charging),
-      cell("dpi", "Current DPI", d.dpi ?? "—", { cls: d.dpi ? "" : "dim" }),
-      cell("rate", "Report rate", d.rate ? `${d.rate}<small>Hz</small>` : "—", { cls: d.rate ? "" : "dim" }),
+      battery("bat", d.connected ? d.battery : null, d.charging),
+      cell("dpi", "Current DPI", d.connected && d.dpi ? d.dpi : "—", { cls: d.connected && d.dpi ? "" : "dim" }),
+      cell("rate", "Report rate", d.connected && d.rate ? `${d.rate}<small>Hz</small>` : "—", { cls: d.connected && d.rate ? "" : "dim" }),
       cell("name", "Reported as", esc(d.name || "—"), { span: 2, cls: "text" }),
       cell("profile", "Active profile", esc((mcfg().profiles.find((p) => p.id === mcfg().active) || {}).name || "—"), { span: 2, cls: "text" }),
     ])}
@@ -446,8 +463,8 @@ function defaultAction(type) {
 
 async function activateProfile(id) {
   // Send pending edits first, or the state that comes back would drop them.
-  await mouseSaver.flush();
-  M = await invoke("activate_profile", { id });
+  if (!(await mouseSaver.flush())) return;
+  onMouseState(await invoke("activate_profile", { id }));
   render();
 }
 
@@ -458,6 +475,7 @@ async function captureKeys(kind) {
     if (kind === "step") {
       const m = mcfg().macros.find((x) => x.id === targetId);
       if (m) {
+        macroHistory.before(m.id, m.steps);
         for (const key of keys) m.steps.push({ type: "key", key, down: true });
         for (const key of [...keys].reverse()) m.steps.push({ type: "key", key, down: false });
       }
@@ -486,36 +504,78 @@ async function captureCombo(kind, onKeys) {
   render();
 }
 
-async function startRecording() {
-  await invoke("start_recording");
-  recording = { start: performance.now(), macroId: mv.macroId };
-  recording.timer = setInterval(() => {
+const recordingTime = () => `${((performance.now() - recording.start) / 1000).toFixed(1)}s`;
+
+function startRecording() {
+  if (recording || keyCapture || !currentMacro()) return;
+  // Lock the editor immediately, even if Stop or navigation beats the reply.
+  const session = { start: performance.now(), macroId: mv.macroId };
+  recording = session;
+  session.started = invoke("start_recording").catch((err) => {
+    clearInterval(session.timer);
+    recording = null;
+    toast(`Couldn't record: ${err}`);
+    render();
+  });
+  session.timer = setInterval(() => {
     const el = $("#rec-time");
-    if (el) el.textContent = ((performance.now() - recording.start) / 1000).toFixed(1) + "s";
+    if (el) el.textContent = recordingTime();
   }, 100);
   render();
 }
 
-async function stopRecording() {
-  const steps = await invoke("stop_recording");
-  clearInterval(recording.timer);
-  // Into the macro the recording started on, even if another one is open now.
-  const m = mcfg().macros.find((x) => x.id === recording.macroId);
-  recording = null;
-  if (m) {
-    m.steps = steps;
-    mouseSaver.save(0);
-    toast(`Recorded ${steps.filter((s) => s.type !== "delay").length} actions`);
-  } else {
-    toast("Recording discarded: the macro was deleted");
+function stopRecording(discard = false) {
+  if (!recording || recording.stopping) return recording?.stopping;
+  const session = recording;
+  session.stopping = finishRecording(session, discard);
+  render();
+  return session.stopping;
+}
+
+async function finishRecording(session, discard) {
+  await session.started;
+  if (recording !== session) return;
+  try {
+    const steps = await invoke("stop_recording");
+    clearInterval(session.timer);
+    recording = null;
+    const m = mcfg().macros.find((x) => x.id === session.macroId);
+    if (discard || !m) toast("Recording discarded");
+    else if (!steps?.length || !actionCount(steps)) toast("No actions recorded. Steps unchanged.");
+    else {
+      replaceSteps(m, steps);
+      toast(`Recorded ${actionLabel(actionCount(steps))}`);
+    }
+  } catch (err) {
+    session.stopping = null;
+    toast(`Couldn't stop recording: ${err}`);
   }
   render();
 }
 
+function replaceSteps(m, steps) {
+  if (JSON.stringify(m.steps) === JSON.stringify(steps)) return;
+  macroHistory.before(m.id, m.steps);
+  m.steps = steps;
+  mouseSaver.save(0);
+}
+
+function restoreSteps(redo) {
+  const m = currentMacro();
+  if (!m || recording || keyCapture) return;
+  const steps = macroHistory.take(m.id, m.steps, redo);
+  if (!steps) return;
+  m.steps = steps;
+  mouseSaver.save(0);
+  render();
+}
+
 function moveStep(i, dir) {
-  const steps = currentMacro().steps;
+  const m = currentMacro();
+  const steps = m.steps;
   const j = i + dir;
   if (j < 0 || j >= steps.length) return;
+  macroHistory.before(m.id, steps);
   [steps[i], steps[j]] = [steps[j], steps[i]];
   mouseSaver.save(0);
   render();
@@ -645,9 +705,26 @@ Object.assign(handlers, {
     mv.macroId = el.dataset.id;
     render();
   },
+  "macro-duplicate"() {
+    const source = currentMacro();
+    const m = { ...structuredClone(source), id: newId(), name: `${source.name || "Untitled"} copy` };
+    mcfg().macros.splice(mcfg().macros.indexOf(source) + 1, 0, m);
+    mv.macroId = m.id;
+    mouseSaver.save(0);
+    render();
+    focusTitle();
+    $(".mrow.sel")?.scrollIntoView({ block: "nearest" });
+  },
+  "macro-undo"() {
+    restoreSteps(false);
+  },
+  "macro-redo"() {
+    restoreSteps(true);
+  },
   "macro-delete"() {
     const m = currentMacro();
     armDelete(m.id, () => {
+      macroHistory.clear(m.id);
       mcfg().macros = mcfg().macros.filter((x) => x.id !== m.id);
       for (const p of mcfg().profiles) {
         for (const side of ["back", "forward"]) if (p[side].type === "macro" && p[side].id === m.id) p[side] = { type: "default" };
@@ -674,15 +751,21 @@ Object.assign(handlers, {
     startRecording();
   },
   "rec-stop"() {
-    stopRecording();
+    return stopRecording();
+  },
+  "rec-discard"() {
+    return stopRecording(true);
   },
   "step-add-key"() {
     captureKeys("step");
   },
   "step-add-delay"() {
-    currentMacro().steps.push({ type: "delay", ms: 50 });
+    const m = currentMacro();
+    macroHistory.before(m.id, m.steps);
+    m.steps.push({ type: "delay", ms: bulkDelay });
     mouseSaver.save(0);
     render();
+    $(".step:last-child")?.scrollIntoView({ block: "nearest" });
   },
   "step-up"(el) {
     moveStep(Number(el.dataset.i), -1);
@@ -691,23 +774,22 @@ Object.assign(handlers, {
     moveStep(Number(el.dataset.i), 1);
   },
   "step-del"(el) {
-    currentMacro().steps.splice(Number(el.dataset.i), 1);
+    const m = currentMacro();
+    macroHistory.before(m.id, m.steps);
+    m.steps.splice(Number(el.dataset.i), 1);
     mouseSaver.save(0);
     render();
   },
   "delays-set"() {
-    const ms = clampInt($("#all-delays").value, 0, MAX_DELAY);
     const m = currentMacro();
-    // Normalise: one delay between every pair of actions.
+    // Apply exactly one delay between each pair of actions.
     const actions = m.steps.filter((s) => s.type !== "delay");
-    m.steps = actions.flatMap((s, i) => (i && ms ? [{ type: "delay", ms }, s] : [s]));
-    mouseSaver.save(0);
+    replaceSteps(m, actions.flatMap((s, i) => (i && bulkDelay ? [{ type: "delay", ms: bulkDelay }, s] : [s])));
     render();
   },
   "delays-clear"() {
     const m = currentMacro();
-    m.steps = m.steps.filter((s) => s.type !== "delay");
-    mouseSaver.save(0);
+    replaceSteps(m, m.steps.filter((s) => s.type !== "delay"));
     render();
   },
 });
@@ -724,8 +806,17 @@ Object.assign(inputFields, {
     render();
   },
   "step-ms"(el) {
-    currentMacro().steps[Number(el.dataset.i)].ms = clampInt(el.value, 0, MAX_DELAY);
+    const m = currentMacro();
+    const step = m.steps[Number(el.dataset.i)];
+    const ms = clampInt(el.value, 0, MAX_DELAY);
+    if (ms === step.ms) return;
+    macroHistory.before(m.id, m.steps, `delay-${el.dataset.i}`);
+    step.ms = ms;
     mouseSaver.save();
+    render();
+  },
+  "bulk-delay"(el) {
+    bulkDelay = clampInt(el.value, 0, MAX_DELAY);
   },
   "macro-repeat"(el) {
     currentMacro().repeat = clampInt(el.value, 1, 1000);
@@ -735,6 +826,12 @@ Object.assign(inputFields, {
 
 // Numbers that need clamping are committed on change (blur / Enter), not per keystroke.
 Object.assign(changeFields, {
+  "bulk-delay"(el) {
+    el.value = bulkDelay;
+  },
+  "step-ms"(el) {
+    el.value = currentMacro().steps[Number(el.dataset.i)].ms;
+  },
   stage(el) {
     const v = clampDpi(el.value);
     el.value = v;
