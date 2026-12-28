@@ -9,6 +9,7 @@
 
 mod design;
 mod limiter;
+mod preamp;
 
 use std::f64::consts::PI;
 use std::fmt;
@@ -62,6 +63,10 @@ impl Filter {
         Filter { kind, freq, gain_db, q }
     }
 
+    fn is_neutral(&self) -> bool {
+        self.gain_db == 0.0 && matches!(self.kind, Kind::Peaking | Kind::LowShelf | Kind::HighShelf)
+    }
+
     /// The filter's coefficients at `rate`, from the RBJ Audio EQ Cookbook
     /// (shelves take Q like the peaking filter does).
     pub fn biquad(&self, rate: f64) -> Biquad {
@@ -107,11 +112,83 @@ pub struct Biquad {
 impl Biquad {
     /// |H| in dB at `freq`.
     pub fn response_db(&self, freq: f64, rate: f64) -> f64 {
-        let w = 2.0 * PI * freq / rate;
-        let (c1, s1, c2, s2) = (w.cos(), w.sin(), (2.0 * w).cos(), (2.0 * w).sin());
-        let (nr, ni) = (self.b0 + self.b1 * c1 + self.b2 * c2, -(self.b1 * s1 + self.b2 * s2));
-        let (dr, di) = (1.0 + self.a1 * c1 + self.a2 * c2, -(self.a1 * s1 + self.a2 * s2));
-        10.0 * ((nr * nr + ni * ni) / (dr * dr + di * di)).log10()
+        Point::new(2.0 * PI * freq / rate).db(self)
+    }
+}
+
+/// cos and sin of w and 2w at one frequency, shared by the fit and Auto preamp.
+#[derive(Clone, Copy)]
+struct Point {
+    w: f64,
+    c1: f64,
+    s1: f64,
+    c2: f64,
+    s2: f64,
+}
+
+impl Point {
+    fn new(w: f64) -> Self {
+        Point { w, c1: w.cos(), s1: w.sin(), c2: (2.0 * w).cos(), s2: (2.0 * w).sin() }
+    }
+
+    /// Real and imaginary parts of the numerator and denominator.
+    #[inline]
+    fn parts(&self, q: &Biquad) -> ([f64; 2], [f64; 2]) {
+        let n = [q.b0 + q.b1 * self.c1 + q.b2 * self.c2, -(q.b1 * self.s1 + q.b2 * self.s2)];
+        let d = [1.0 + q.a1 * self.c1 + q.a2 * self.c2, -(q.a1 * self.s1 + q.a2 * self.s2)];
+        (n, d)
+    }
+
+    /// Squared magnitudes of the numerator and denominator.
+    #[inline]
+    fn powers(&self, q: &Biquad) -> (f64, f64) {
+        let (n, d) = self.parts(q);
+        (n[0] * n[0] + n[1] * n[1], d[0] * d[0] + d[1] * d[1])
+    }
+
+    #[inline]
+    fn power(&self, q: &Biquad) -> f64 {
+        let (n, d) = self.powers(q);
+        n / d
+    }
+
+    fn db(&self, q: &Biquad) -> f64 {
+        10.0 * self.power(q).log10()
+    }
+}
+
+/// Frequencies used to compare many candidate curves at the same rate.
+/// The phase terms depend only on the grid. Coefficients depend only on
+/// the candidate, so compute them once per sweep, in the original order.
+pub struct ResponseGrid {
+    rate: f64,
+    points: Vec<Point>,
+}
+
+impl ResponseGrid {
+    pub fn new(rate: f64, frequencies: &[f64]) -> Self {
+        let points = frequencies.iter().map(|&f| Point::new(2.0 * PI * f / rate)).collect();
+        Self { rate, points }
+    }
+
+    pub fn response_db(&self, curve: &Curve) -> impl ExactSizeIterator<Item = f64> + '_ {
+        let preamp = curve.preamp_db;
+        let sections: Vec<_> = curve.filters.iter().map(|f| f.biquad(self.rate)).collect();
+        self.points.iter().map(move |p| preamp + sections.iter().map(|q| p.db(q)).sum::<f64>())
+    }
+
+    /// RMS and largest absolute deviation from one measured dB value per
+    /// frequency. Keep the whole sweep together in the optimized DSP crate.
+    pub fn error_db(&self, curve: &Curve, target: &[f64]) -> (f64, f64) {
+        let (mut sum, mut max) = (0.0, 0.0f64);
+        let response = self.response_db(curve);
+        let count = response.len();
+        for (db, &t) in response.zip(target) {
+            let e = db - t;
+            sum += e * e;
+            max = max.max(e.abs());
+        }
+        ((sum / count as f64).sqrt(), max)
     }
 }
 
@@ -126,16 +203,6 @@ impl Curve {
     /// The curve's gain in dB at `freq`, preamp included.
     pub fn response_db(&self, freq: f64, rate: f64) -> f64 {
         self.preamp_db + self.filters.iter().map(|f| f.biquad(rate).response_db(freq, rate)).sum::<f64>()
-    }
-
-    /// The most the filters (without the preamp) lift any frequency from
-    /// 20 Hz to 20 kHz, in dB; 0 if they only cut.
-    pub fn max_boost_db(&self, rate: f64) -> f64 {
-        let filters = Curve { preamp_db: 0.0, filters: self.filters.clone() };
-        (0..=2000)
-            .map(|k| 20.0 * 1000f64.powf(k as f64 / 2000.0))
-            .map(|f| filters.response_db(f, rate))
-            .fold(0.0, f64::max)
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -208,7 +275,6 @@ pub struct Processor {
     /// `[s1, s2]` per channel per section, room for [`MAX_SECTIONS`].
     state: Vec<[f64; 2]>,
     limiter: Option<Limiter>,
-    frame: Vec<f32>,
 }
 
 impl Processor {
@@ -218,7 +284,6 @@ impl Processor {
             design: *design,
             state: vec![[0.0; 2]; MAX_SECTIONS * channels],
             limiter: limit.then(|| Limiter::new(rate, channels)),
-            frame: vec![0.0; channels],
         }
     }
 
@@ -257,9 +322,7 @@ impl Processor {
                 *s = if x.abs() < TINY { 0.0 } else { x as f32 };
             }
             if let Some(l) = &mut self.limiter {
-                self.frame.copy_from_slice(frame);
-                l.process(&mut self.frame);
-                frame.copy_from_slice(&self.frame);
+                l.process(frame);
             }
         }
         let mut broken = false;
@@ -340,6 +403,27 @@ mod tests {
         let rms = (tail.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / tail.len() as f64).sqrt();
         let db = 20.0 * (rms / (0.1 / 2f64.sqrt())).log10();
         assert!((db - 3.0).abs() < 0.01, "{db}");
+    }
+
+    #[test]
+    fn in_place_limiting_matches_a_separate_limiter() {
+        let curve = Curve { preamp_db: -1.0, filters: vec![Filter::new(Kind::Peaking, 100.0, 6.0, 1.0)] };
+        let design = curve.design(48000.0);
+        for channels in [1, 2, 8] {
+            let mut combined = Processor::new(&design, 48000, channels, true);
+            let mut eq = Processor::new(&design, 48000, channels, false);
+            let mut limiter = Limiter::new(48000, channels);
+            for n in [1, 239, 480, 1440, 731] {
+                let mut buf: Vec<_> = (0..n * channels).map(|i| (i as f32 * 0.03).sin() * 1.5).collect();
+                let mut expected = buf.clone();
+                eq.process(&mut expected);
+                for frame in expected.chunks_exact_mut(channels) {
+                    limiter.process(frame);
+                }
+                combined.process(&mut buf);
+                assert_eq!(buf, expected);
+            }
+        }
     }
 
     #[test]

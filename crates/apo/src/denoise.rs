@@ -121,6 +121,9 @@ pub struct Denoiser {
     /// already filled with silence, or from before a restart. Keeps the
     /// latency from growing.
     skip: u64,
+    /// Model lookahead can still contain the previous stream. Consume
+    /// these samples on the normal schedule, playing silence in their place.
+    mute_until: u64,
 }
 
 impl Denoiser {
@@ -152,7 +155,10 @@ impl Denoiser {
             })?
             .thread()
             .clone();
-        Ok(Denoiser { channels: channels.max(1), high_pass: HighPass::new(HIGH_PASS_HZ), to_worker, from_worker, shared, worker, running: false, waited: 0, sent: 0, taken: 0, skip: 0 })
+        Ok(Denoiser {
+            channels: channels.max(1), high_pass: HighPass::new(HIGH_PASS_HZ), to_worker, from_worker, shared, worker,
+            running: false, waited: 0, sent: 0, taken: 0, skip: 0, mute_until: 0,
+        })
     }
 
     pub fn underruns(&self) -> u32 {
@@ -215,7 +221,9 @@ impl Denoiser {
         let take = frames.min(available);
         if let Ok(chunk) = self.from_worker.read_chunk(take) {
             let (a, b) = chunk.as_slices();
-            for (i, &s) in a.iter().chain(b.iter()).enumerate() {
+            let muted = self.mute_until.saturating_sub(self.taken).min(take as u64) as usize;
+            output[..muted * n].fill(0.0);
+            for (i, &s) in a.iter().chain(b.iter()).enumerate().skip(muted) {
                 output[i * n..i * n + n].fill(s);
             }
             chunk.commit_all();
@@ -237,7 +245,11 @@ impl Denoiser {
     /// Drop everything already sent to the worker and wait for the cushion
     /// again, e.g. after suppression was off for a while. Real-time safe.
     pub fn restart(&mut self) {
+        // Discard the old queue. The model's three frames of lookahead
+        // must still count towards the cushion while the worker catches up.
         self.skip = self.sent - self.taken;
+        self.mute_until = self.sent + MODEL_DELAY as u64;
+        self.high_pass.s = [0.0; 2];
         self.running = false;
     }
 
@@ -294,7 +306,9 @@ fn work(shared: &Shared, mut input: Consumer<f32>, mut output: Producer<f32>, lo
     let mut noisy = ndarray::Array2::<f32>::zeros((1, FRAME));
     let mut enhanced = ndarray::Array2::<f32>::zeros((1, FRAME));
     while !shared.stop.load(Ordering::Acquire) {
-        while input.slots() >= FRAME {
+        // Keep every accepted input paired with one output. Dropping a
+        // partial frame would make a later restart skip new audio as well.
+        while input.slots() >= FRAME && output.slots() >= FRAME {
             let Ok(chunk) = input.read_chunk(FRAME) else { break };
             let (a, b) = chunk.as_slices();
             for (dst, &src) in noisy.iter_mut().zip(a.iter().chain(b.iter())) {
@@ -312,8 +326,9 @@ fn work(shared: &Shared, mut input: Consumer<f32>, mut output: Producer<f32>, lo
                 crate::health::set_model(crate::health::Model::Failed);
                 return;
             }
-            // A full ring means the real-time side stopped reading; drop rather than wait.
-            if let Ok(mut chunk) = output.write_chunk_uninit(FRAME.min(output.slots())) {
+            // The only other thread is a reader, so the reserved space
+            // cannot shrink while inference runs.
+            if let Ok(mut chunk) = output.write_chunk_uninit(FRAME) {
                 let (a, b) = chunk.as_mut_slices();
                 for (slot, &s) in a.iter_mut().chain(b.iter_mut()).zip(enhanced.iter()) {
                     slot.write(s);
@@ -377,45 +392,66 @@ mod tests {
         out
     }
 
-    /// A late worker costs a dropout but not lasting latency, and a restart
-    /// doesn't leave old audio queued.
+    /// Drive the worker rings by hand. Back-to-back wall-clock calls can
+    /// still finish on time, so they cannot reliably exercise a dropout.
     #[test]
     fn latency_recovers_after_a_dropout_and_a_restart() {
-        let mut d = Denoiser::new(1, quiet).unwrap();
-        // The model takes a few hundred ms to load; until then the mic is silent.
+        let (to_worker, mut input) = RingBuffer::new(RING);
+        let (mut output, from_worker) = RingBuffer::new(RING);
+        let mut d = Denoiser {
+            channels: 1, high_pass: HighPass::new(HIGH_PASS_HZ), to_worker, from_worker,
+            shared: Arc::new(Shared {
+                ready: AtomicBool::new(false), stop: AtomicBool::new(false), failed: AtomicBool::new(false),
+                atten_db: AtomicU32::new(0), underruns: AtomicU32::new(0),
+            }),
+            worker: std::thread::current(), running: false, waited: 0, sent: 0, taken: 0, skip: 0, mute_until: 0,
+        };
         let mut out = vec![1.0; FRAME];
         assert!(d.process(&noise(FRAME, 0.2), &mut out, FRAME, 1.0));
         assert!(out.iter().all(|&s| s == 0.0));
-        let start = std::time::Instant::now();
-        while !d.shared.ready.load(Ordering::Acquire) {
-            assert!(!d.shared.failed.load(Ordering::Acquire), "model failed to load");
-            assert!(start.elapsed() < Duration::from_secs(30), "model took too long to load");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let input = noise(FRAME, 0.2);
-        let mut out = vec![0.0; FRAME];
-        let mut step = |d: &mut Denoiser, wait: u64| {
-            assert!(d.process(&input, &mut out, FRAME, 1.0));
-            std::thread::sleep(Duration::from_millis(wait));
-            d.from_worker.slots()
+        d.shared.ready.store(true, Ordering::Release);
+
+        // Tag each period with its number, including the model's lookahead.
+        let mut produced = 0usize;
+        let mut step = |d: &mut Denoiser, work: usize| {
+            assert!(d.process(&[0.2; FRAME], &mut out, FRAME, 1.0));
+            for _ in 0..work {
+                input.read_chunk(FRAME).unwrap().commit_all();
+                produced += 1;
+                let tag = produced.saturating_sub(MODEL_DELAY / FRAME) as f32;
+                for _ in 0..FRAME {
+                    output.push(tag).unwrap();
+                }
+            }
+            assert!(out.iter().all(|&s| s == out[0]));
+            out[0]
         };
-        for _ in 0..20 {
-            step(&mut d, 3);
+        let latency = LATENCY / FRAME;
+        for i in 1..=10usize {
+            assert_eq!(step(&mut d, 1), i.saturating_sub(latency) as f32);
         }
-        let steady = step(&mut d, 3);
-        // Two periods back to back: the second finds the worker hasn't caught up.
-        step(&mut d, 0);
-        step(&mut d, 0);
-        for _ in 0..20 {
-            step(&mut d, 3);
-        }
-        assert!(d.underruns() > 0);
-        assert_eq!(step(&mut d, 3), steady);
+        assert_eq!(d.underruns(), 0);
+        assert_eq!(step(&mut d, 0), (11 - latency) as f32);
+        assert_eq!(step(&mut d, 0), (12 - latency) as f32);
+        assert_eq!(step(&mut d, 3), 0.0);
+        assert_eq!(d.underruns(), 1);
+        assert_eq!(step(&mut d, 1), (14 - latency) as f32);
         d.restart();
-        for _ in 0..20 {
-            step(&mut d, 3);
+        for _ in 0..latency {
+            assert_eq!(step(&mut d, 1), 0.0, "audio from before restart");
         }
-        assert_eq!(step(&mut d, 3), steady);
+        assert_eq!(step(&mut d, 1), 15.0);
+        assert_eq!(d.underruns(), 1);
+
+        // A worker one period late just as the first new frame becomes
+        // audible uses the cushion, without adding another period of latency.
+        d.restart();
+        for work in [1, 1, 1, 1, 0] {
+            assert_eq!(step(&mut d, work), 0.0);
+        }
+        assert_eq!(step(&mut d, 2), 21.0);
+        assert_eq!(step(&mut d, 1), 22.0);
+        assert_eq!(d.underruns(), 1);
     }
 
     #[test]

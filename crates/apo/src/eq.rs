@@ -33,33 +33,63 @@ pub(crate) fn failed() -> bool {
 }
 
 /// What the app asked for, as the settings thread last read it.
+#[derive(PartialEq)]
 pub(crate) struct Wanted {
     pub on: bool,
     pub curve: Curve,
 }
 
-static WANTED: Mutex<Option<Wanted>> = Mutex::new(None);
+// A mic change also signals the shared registry key. Only a different EQ
+// needs a new design, and streams at the same sample rate can share it.
+#[derive(Default)]
+struct Designs {
+    wanted: Option<Wanted>,
+    rates: Vec<(u32, Design)>,
+}
+
+impl Designs {
+    fn update(&mut self, next: Wanted) -> bool {
+        if self.wanted.as_ref() == Some(&next) {
+            return false;
+        }
+        self.wanted = Some(next);
+        self.rates.clear();
+        true
+    }
+
+    fn get(&mut self, rate: u32) -> Option<Design> {
+        let w = self.wanted.as_ref().filter(|w| w.on)?;
+        if let Some((_, design)) = self.rates.iter().find(|(hz, _)| *hz == rate) {
+            return Some(*design);
+        }
+        let design = w.curve.design(rate as f64);
+        self.rates.push((rate, design));
+        Some(design)
+    }
+}
+
+static DESIGNS: Mutex<Designs> = Mutex::new(Designs { wanted: None, rates: Vec::new() });
 /// Every locked instance, so a new curve reaches them all.
 static SLOTS: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
 
 /// One locked stream's mailbox: the settings thread designs for its rate and
 /// leaves the result here; the audio thread picks it up with `try_lock`.
 struct Slot {
-    rate: f64,
+    rate: u32,
     pending: Mutex<Option<Option<Design>>>,
 }
 
 /// The design for `rate`, or `None` for passthrough.
-fn design_for(rate: f64) -> Option<Design> {
-    let wanted = WANTED.lock().ok()?;
-    let w = wanted.as_ref().filter(|w| w.on)?;
-    Some(w.curve.design(rate))
+fn design_for(rate: u32) -> Option<Design> {
+    DESIGNS.lock().ok()?.get(rate)
 }
 
 /// Called by the settings thread when the registry values change.
 pub(crate) fn set_wanted(wanted: Wanted) {
-    if let Ok(mut w) = WANTED.lock() {
-        *w = Some(wanted);
+    if let Ok(mut designs) = DESIGNS.lock() {
+        if !designs.update(wanted) {
+            return;
+        }
     }
     let slots: Vec<Arc<Slot>> = SLOTS.lock().map(|s| s.clone()).unwrap_or_default();
     for slot in slots {
@@ -187,11 +217,11 @@ impl IAudioProcessingObjectConfiguration_Impl for EqApo_Impl {
             let rate = f.fFramesPerSecond.round().max(1.0) as u32;
             // Listed before the design is made, so a curve that changes in
             // between is still sent here.
-            let slot = Arc::new(Slot { rate: rate as f64, pending: Mutex::new(None) });
+            let slot = Arc::new(Slot { rate, pending: Mutex::new(None) });
             if let Ok(mut slots) = SLOTS.lock() {
                 slots.push(slot.clone());
             }
-            let design = design_for(rate as f64);
+            let design = design_for(rate);
             let mut processor = Processor::new(&design.unwrap_or_default(), rate, channels, true);
             processor.reset();
             let latency = processor.latency() as u64 * 10_000_000 / rate as u64;
@@ -296,6 +326,22 @@ impl IAudioSystemEffects_Impl for EqApo_Impl {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn share_designs_until_the_eq_changes() {
+        let mut designs = super::Designs::default();
+        let wanted = |on| super::Wanted { on, curve: kit_eq::Curve::default() };
+        assert!(designs.update(wanted(true)));
+        let first = designs.get(48_000).unwrap();
+        assert!(!designs.update(wanted(true)));
+        assert_eq!(designs.get(48_000), Some(first));
+        assert_eq!(designs.rates.len(), 1);
+        assert!(designs.get(44_100).is_some());
+        assert_eq!(designs.rates.len(), 2);
+        assert!(designs.update(wanted(false)));
+        assert!(designs.get(48_000).is_none());
+        assert!(designs.rates.is_empty());
+    }
+
     use super::*;
     use kit_eq::{Filter, Kind};
     use windows::core::Interface;

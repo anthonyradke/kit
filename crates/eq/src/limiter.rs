@@ -76,18 +76,19 @@ impl Limiter {
     /// Add this frame's need and return the lowest need in the window.
     fn window_min(&mut self, need: f32) -> f32 {
         let cap = self.window;
+        // A steadily rising need can fill the entire ring. Expire the oldest
+        // frame before writing into its slot. Only one can expire per call.
+        if self.len > 0 && self.frame.wrapping_sub(self.queue[self.head].0) >= cap as u64 {
+            self.head = (self.head + 1) % cap;
+            self.len -= 1;
+        }
         // Needs at least as high as this one can never be the minimum again.
         while self.len > 0 && self.queue[(self.head + self.len - 1) % cap].1 >= need {
             self.len -= 1;
         }
         self.queue[(self.head + self.len) % cap] = (self.frame, need);
         self.len += 1;
-        // Drop what has left the window (the newest entry never has).
-        while self.frame - self.queue[self.head].0 >= cap as u64 {
-            self.head = (self.head + 1) % cap;
-            self.len -= 1;
-        }
-        self.frame += 1;
+        self.frame = self.frame.wrapping_add(1);
         self.queue[self.head].1
     }
 
@@ -139,6 +140,40 @@ mod tests {
                 f[0]
             })
             .collect()
+    }
+
+    #[test]
+    fn window_min_matches_a_full_scan_across_wraps() {
+        for rate in [48000, 44100, 1000, 1] {
+            let mut l = Limiter::new(rate, 2);
+            let w = l.window;
+            l.frame = u64::MAX - 2 * w as u64;
+            let mut needs = Vec::new();
+            for i in 0..8 * w {
+                let need = match i / w {
+                    // A fading peak fills every slot, then wraps several times.
+                    0..=3 => (i + 1) as f32 / (4 * w) as f32,
+                    4 => 1.0,
+                    5 => 0.5,
+                    _ => ((i * 19) % 37) as f32 / 37.0,
+                };
+                needs.push(need);
+                let expected = needs[(i + 1).saturating_sub(w)..].iter().copied().fold(1.0, f32::min);
+                assert_eq!(l.window_min(need), expected, "rate {rate}, frame {i}");
+                assert!(l.len <= w);
+            }
+        }
+    }
+
+    #[test]
+    fn peak_expires_on_the_first_frame_outside_the_hold_window() {
+        let mut l = Limiter::new(48000, 2);
+        assert_eq!(l.window, 1440);
+        assert_eq!(l.window_min(0.25), 0.25);
+        for _ in 1..1440 {
+            assert_eq!(l.window_min(1.0), 0.25);
+        }
+        assert_eq!(l.window_min(1.0), 1.0);
     }
 
     /// Amplitude of the component at `f` (Hann-windowed DFT) in `x` at 48 kHz.

@@ -68,6 +68,9 @@ pub(crate) fn guard<T>(what: &str, f: impl FnOnce() -> windows::core::Result<T>)
 
 /// Best-effort diagnostics. Never called from `APOProcess`.
 pub(crate) fn log(msg: &str) {
+    if cfg!(test) {
+        return;
+    }
     let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(LOG_PATH) else { return };
     if f.metadata().map(|m| m.len() > 256 * 1024).unwrap_or(false) {
         return;

@@ -23,7 +23,7 @@
 
 use std::f64::consts::{LN_10, PI};
 
-use crate::{Biquad, Curve, Filter};
+use crate::{Biquad, Curve, Filter, Point};
 
 /// Most filters a [`Design`] holds: the headset's 10 bands, the bass slider
 /// and room to spare.
@@ -85,40 +85,11 @@ impl Curve {
 }
 
 /// The rate Sonar runs its EQ at.
-const SONAR_RATE: f64 = 96000.0;
+pub(super) const SONAR_RATE: f64 = 96000.0;
 
 /// Where the fit looks: 20 Hz to 20 kHz (or 90% of Nyquist), log spaced.
 const POINTS: usize = 160;
 const ITERATIONS: usize = 10;
-
-/// cos and sin of w and 2w at one frequency.
-#[derive(Clone, Copy)]
-struct Point {
-    w: f64,
-    c1: f64,
-    s1: f64,
-    c2: f64,
-    s2: f64,
-}
-
-impl Point {
-    fn new(w: f64) -> Self {
-        Point { w, c1: w.cos(), s1: w.sin(), c2: (2.0 * w).cos(), s2: (2.0 * w).sin() }
-    }
-
-    /// |numerator|^2 and |denominator|^2 of `q` here, with their real and
-    /// imaginary parts.
-    fn parts(&self, q: &Biquad) -> ([f64; 2], [f64; 2]) {
-        let n = [q.b0 + q.b1 * self.c1 + q.b2 * self.c2, -(q.b1 * self.s1 + q.b2 * self.s2)];
-        let d = [1.0 + q.a1 * self.c1 + q.a2 * self.c2, -(q.a1 * self.s1 + q.a2 * self.s2)];
-        (n, d)
-    }
-
-    fn db(&self, q: &Biquad) -> f64 {
-        let (n, d) = self.parts(q);
-        10.0 * ((n[0] * n[0] + n[1] * n[1]) / (d[0] * d[0] + d[1] * d[1])).log10()
-    }
-}
 
 /// Poles strictly inside the unit circle (the stability triangle).
 fn stable(q: &Biquad) -> bool {
@@ -169,23 +140,27 @@ impl Filter {
     }
 
     /// Whether the filter can be built at `rate`.
-    fn valid(&self, rate: f64) -> bool {
+    pub(super) fn valid(&self, rate: f64) -> bool {
         let finite = [self.freq, self.gain_db, self.q, rate].iter().all(|x| x.is_finite());
         finite && self.freq > 0.0 && self.freq < 0.49 * rate && self.q > 0.0 && self.gain_db.abs() <= 40.0
     }
 
     fn try_matched(&self, rate: f64) -> Option<Biquad> {
         let target = self.biquad(2.0 * rate);
+        // 1. Poles squared: z^2 + a1 z + a2 has roots p, q; the polynomial
+        // with roots p^2, q^2 is z^2 - (p^2 + q^2) z + (pq)^2.
+        let a1 = 2.0 * target.a2 - target.a1 * target.a1;
+        let a2 = target.a2 * target.a2;
+        // A 0 dB peak or shelf has identical numerator and denominator.
+        // Keep its slot and poles for state carried across a live edit.
+        if self.is_neutral() {
+            return Some(Biquad { b0: 1.0, b1: a1, b2: a2, a1, a2 }).filter(stable);
+        }
         let top = 20000f64.min(0.45 * rate);
         let points: Vec<Point> =
             (0..POINTS).map(|k| 20.0 * (top / 20.0).powf(k as f64 / (POINTS - 1) as f64)).map(|f| Point::new(2.0 * PI * f / rate)).collect();
         // The target in dB, at half the angle (the double rate).
         let want: Vec<f64> = points.iter().map(|p| Point::new(p.w / 2.0).db(&target)).collect();
-
-        // 1. Poles squared: z^2 + a1 z + a2 has roots p, q; the polynomial
-        // with roots p^2, q^2 is z^2 - (p^2 + q^2) z + (pq)^2.
-        let a1 = 2.0 * target.a2 - target.a1 * target.a1;
-        let a2 = target.a2 * target.a2;
 
         // 2. |B(w)|^2 = B0 f0 + B1 f1 + B2 f2 with f1 = sin^2(w/2),
         // f0 = 1 - f1, f2 = 4 f0 f1; fit it to want * |A(w)|^2 in relative terms.
@@ -351,6 +326,24 @@ mod tests {
     fn at_96k_the_design_is_sonars() {
         let f = Filter::new(Kind::Peaking, 12000.0, 3.0, 0.707);
         assert_eq!(f.matched(96000.0), f.biquad(96000.0));
+    }
+
+    #[test]
+    fn zero_gain_is_exactly_flat_except_for_pass_filters() {
+        let kinds = [Kind::Peaking, Kind::LowShelf, Kind::HighShelf, Kind::LowPass, Kind::HighPass];
+        let filters = kinds.map(|kind| Filter::new(kind, 1000.0, 0.0, 0.707));
+        let curve = Curve { preamp_db: 0.0, filters: filters.into() };
+        for rate in [44100.0, 48000.0, 96000.0] {
+            let d = curve.design(rate);
+            let sections = d.sections();
+            assert_eq!(sections.len(), kinds.len());
+            for q in &sections[..3] {
+                assert!(stable(q));
+                assert_eq!([q.b0, q.b1, q.b2], [1.0, q.a1, q.a2]);
+            }
+            assert!(sections[3].response_db(10000.0, rate) < -30.0);
+            assert!(sections[4].response_db(100.0, rate) < -30.0);
+        }
     }
 
     #[test]
