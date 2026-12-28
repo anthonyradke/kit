@@ -14,6 +14,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use super::state::Shared;
 
 pub enum Cmd {
+    /// Release the receiver until a mouse is picked again.
+    Disable,
     /// Settings of the active profile (also clears any temporary DPI).
     Apply { dpi: u16, rate: u16 },
     /// Temporary DPI override (DPI shift button); `None` restores.
@@ -97,6 +99,14 @@ impl Worker {
             if !self.drain_commands() {
                 return;
             }
+            if self.desired.is_none() {
+                if self.status != prev {
+                    self.publish();
+                }
+                let Ok(cmd) = self.rx.recv() else { return };
+                self.handle(cmd);
+                continue;
+            }
             if self.mouse.is_none() {
                 self.try_open();
             }
@@ -129,6 +139,15 @@ impl Worker {
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
+            Cmd::Disable => {
+                self.mouse = None;
+                self.wireless_index = None;
+                self.desired = None;
+                self.temp_dpi = None;
+                self.rate_applied = false;
+                self.status = Status::default();
+                self.next_open = Instant::now();
+            }
             Cmd::Apply { dpi, rate } => {
                 if self.desired.map(|d| d.1) != Some(rate) {
                     self.rate_applied = false;
@@ -203,10 +222,13 @@ impl Worker {
             }
             let dpi = m.set_dpi(target)?;
             let hz = if full {
-                if m.report_rate()? != rate {
+                let current = m.report_rate()?;
+                if current != rate {
                     m.set_report_rate(rate)?;
+                    Some(m.report_rate()?)
+                } else {
+                    Some(current)
                 }
-                Some(m.report_rate()?)
             } else {
                 None
             };

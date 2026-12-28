@@ -114,13 +114,17 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::Destroyed = event {
+                tray::editor_closed();
                 mouse::on_window_destroyed(window.app_handle());
+                keyboard::state::end_preview(window.app_handle());
                 headset::on_window_destroyed(window.app_handle());
             }
         })
         .invoke_handler(tauri::generate_handler![
             get_autostart,
             set_autostart,
+            tray::editor_ready,
+            tray::quit,
             setup::app_config,
             setup::app_save,
             loadout::activate_loadout,

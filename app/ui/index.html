@@ -39,6 +39,13 @@
     <main id="main" class="main"></main>
   </div>
   <div id="toast" class="toast" role="status"></div>
+  <section id="installing" hidden aria-labelledby="install-title">
+    <div>
+      <h1 class="h1" id="install-title">Updating kit</h1>
+      <progress id="install-progress" max="100" aria-label="Download progress"></progress>
+      <p class="hint">Your settings are saved. kit will restart when the update is ready.</p>
+    </div>
+  </section>
   <dialog id="picker" aria-labelledby="picker-title"></dialog>
 
   <script src="core.js"></script>

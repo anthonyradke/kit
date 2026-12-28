@@ -88,31 +88,58 @@ function morph(root, html) {
   }
 }
 
+// Only for chrome with no editable fields. A form can change underneath
+// identical HTML, for example when a hardware action resets a checkbox.
+const lastMarkup = new WeakMap();
+function morphChrome(root, html) {
+  if (lastMarkup.get(root) === html) return;
+  morph(root, html);
+  lastMarkup.set(root, html);
+}
+
 function sameNode(a, b) {
   if (a.nodeType !== b.nodeType || a.nodeName !== b.nodeName) return false;
   return a.nodeType !== 1 || a.getAttribute("data-key") === b.getAttribute("data-key");
 }
 
 function patchChildren(parent, next) {
-  const olds = [...parent.childNodes];
-  const news = [...next.childNodes];
-  news.forEach((n, i) => {
-    const o = olds[i];
-    if (!o) parent.appendChild(n);
-    else if (!sameNode(o, n)) parent.replaceChild(n, o);
+  // Walk both sibling chains in place. Save the next pointers before moving
+  // or replacing nodes so a patch never needs a pair of arrays per element.
+  let o = parent.firstChild;
+  let n = next.firstChild;
+  while (o && n) {
+    const oldNext = o.nextSibling, newNext = n.nextSibling;
+    if (!sameNode(o, n)) parent.replaceChild(n, o);
     else if (o.nodeType !== 1) {
       if (o.nodeValue !== n.nodeValue) o.nodeValue = n.nodeValue;
     } else {
       patchAttrs(o, n);
-      patchChildren(o, n);
+      if (o.firstChild || n.firstChild) patchChildren(o, n);
     }
-  });
-  for (let i = news.length; i < olds.length; i++) olds[i].remove();
+    o = oldNext;
+    n = newNext;
+  }
+  while (n) {
+    const sibling = n.nextSibling;
+    parent.appendChild(n);
+    n = sibling;
+  }
+  while (o) {
+    const sibling = o.nextSibling;
+    o.remove();
+    o = sibling;
+  }
 }
 
 function patchAttrs(o, n) {
-  for (const { name } of [...o.attributes]) if (!n.hasAttribute(name)) o.removeAttribute(name);
-  for (const { name, value } of [...n.attributes]) if (o.getAttribute(name) !== value) o.setAttribute(name, value);
+  for (let i = o.attributes.length - 1; i >= 0; --i) {
+    const name = o.attributes[i].name;
+    if (!n.hasAttribute(name)) o.removeAttribute(name);
+  }
+  for (let i = 0; i < n.attributes.length; ++i) {
+    const { name, value } = n.attributes[i];
+    if (o.getAttribute(name) !== value) o.setAttribute(name, value);
+  }
   // A tray action can change the focused switch or slider. Preserve typing only.
   if (o.tagName === "INPUT") {
     if (o.type === "checkbox") o.checked = n.hasAttribute("checked");
@@ -126,7 +153,7 @@ function patchAttrs(o, n) {
 // Each device saves its whole config, debounced. `unsaved()` guards incoming
 // state events from wiping edits the backend doesn't have yet.
 
-function makeSaver(command, getConfig, onSaved) {
+function makeSaver(command, getConfig, onSaved = () => {}) {
   let timer = null;
   let inFlight = null;
   let failed = false;
@@ -169,14 +196,14 @@ function makeSaver(command, getConfig, onSaved) {
 
 // Scope history to a single editable value. Never restore a whole device
 // configuration over a newer hotkey, tray switch or hardware report.
-function editHistory() {
+function editHistory(snapshot = structuredClone) {
   const entries = new Map();
   return {
     before(id, value, group = "") {
       const h = entries.get(id) || { past: [], future: [] };
       const now = performance.now();
       if (!group || h.group !== group || now - h.time > 600) {
-        h.past.push(structuredClone(value));
+        h.past.push(snapshot(value));
         if (h.past.length > 40) h.past.shift();
       }
       h.future = [];
@@ -189,7 +216,7 @@ function editHistory() {
       const source = redo ? h?.future : h?.past;
       if (!source?.length) return;
       h.group = "";
-      (redo ? h.past : h.future).push(structuredClone(current));
+      (redo ? h.past : h.future).push(snapshot(current));
       return source.pop();
     },
     clear(id) {

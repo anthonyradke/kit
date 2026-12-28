@@ -2,9 +2,11 @@
 //! mic noise suppression APO on an endpoint.
 
 pub mod apo;
+mod notify;
 mod policy;
 mod stream;
 
+pub use notify::{EndpointChange, EndpointNotifications};
 pub use stream::{Capture, Format, Loopback, Render, RATE};
 
 use windows::core::PWSTR;

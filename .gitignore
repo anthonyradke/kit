@@ -4,3 +4,4 @@
 /.impeccable/tmp
 /.impeccable/mocks
 /firmware-out
+/scripts/__pycache__

@@ -32,10 +32,22 @@ pub fn mouse_state(app: AppHandle) -> UiState {
     state::ui_state(&app)
 }
 
+/// A save can reset the current DPI stage or register new shortcuts. The
+/// editor already has the profiles and potentially thousands of macro steps.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Saved {
+    dpi_stage: usize,
+    hotkey_errors: Vec<String>,
+}
+
 #[tauri::command]
-pub fn mouse_save(app: AppHandle, config: Config) -> Result<UiState, String> {
+pub fn mouse_save(app: AppHandle, config: Config) -> Result<Saved, String> {
     state::update_config(&app, config)?;
-    Ok(state::ui_state(&app))
+    let shared = app.state::<state::Shared>();
+    let dpi_stage = shared.core.lock().unwrap().dpi_stage;
+    let hotkey_errors = shared.hotkey_errors.lock().unwrap().clone();
+    Ok(Saved { dpi_stage, hotkey_errors })
 }
 
 #[tauri::command]

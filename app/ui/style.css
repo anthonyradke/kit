@@ -218,6 +218,12 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
   color: var(--ink-3); font-size: 12.5px; font-weight: 600; white-space: nowrap; transition: background .12s, color .12s;
 }
 .tb-upd[hidden] { display: none; }
+body:has(> #installing:not([hidden])) .titlebar :is(.tb-title, .tabs, .quick-open) { display: none; }
+#installing:not([hidden]) {
+  position: fixed; inset: 44px 0 0; z-index: 5; display: grid; place-items: center;
+  background: var(--ground); text-align: center;
+}
+#install-progress { width: 100%; height: 8px; margin: 8px 0 12px; accent-color: var(--ink); }
 .tb-upd svg { width: 14px; height: 14px; }
 .tb-upd:hover:not(:disabled) { background: var(--raise-2); color: var(--ink); }
 .tb-upd.ready, .tb-upd.busy { padding: 0 11px 0 9px; }
@@ -848,7 +854,7 @@ body.in-setup .rail { display: none; }
 ::-webkit-scrollbar-corner { background: transparent; }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 
 /* Captions and band values never wrap; long ones truncate. */
@@ -868,9 +874,4 @@ body.in-setup .rail { display: none; }
   .kkey .kl { font-size: 11px; }
   .kkey .ks { font-size: 8.5px; }
   .setup { padding: 22px 26px 24px; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .tb-upd svg { animation: none !important; }
-  .leds .kkey.lit { animation: none !important; }
 }

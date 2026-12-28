@@ -18,17 +18,18 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
 
 pub fn on_window_destroyed(app: &AppHandle) {
     mic_test::clear(app);
+    state::end_preview(app);
 }
 
 #[tauri::command]
 pub fn headset_state(app: AppHandle) -> UiState {
+    let _ = app.state::<Shared>().audio_tx.send(audio::Cmd::WindowOpened);
     state::ui_state(&app)
 }
 
 #[tauri::command]
-pub fn headset_save(app: AppHandle, config: Config) -> Result<UiState, String> {
-    state::update_config(&app, config)?;
-    Ok(state::ui_state(&app))
+pub fn headset_save(app: AppHandle, config: Config) -> Result<(), String> {
+    state::update_config(&app, config)
 }
 
 #[tauri::command]
@@ -38,8 +39,8 @@ pub fn activate_preset(app: AppHandle, id: String) -> UiState {
 }
 
 #[tauri::command]
-pub fn preview_eq(app: AppHandle, bands: Vec<Band>, tone: Tone) {
-    state::preview_eq(&app, bands, tone);
+pub fn preview_eq(app: AppHandle, id: String, bands: Vec<Band>, tone: Tone) {
+    state::preview_eq(&app, &id, bands, tone);
 }
 
 #[tauri::command]
@@ -58,10 +59,10 @@ pub fn set_apo_installed(app: AppHandle, install: bool) -> Result<UiState, Strin
     };
     if result.is_ok() {
         // The settings key exists now; give the APO our current settings.
-        let mic = app.state::<Shared>().core.lock().unwrap().mic.clone();
-        let _ = sysaudio::apo::set_mic_settings(mic.denoise, mic.strength as u32);
+        state::apply(&app);
+    } else {
+        let _ = app.state::<Shared>().audio_tx.send(audio::Cmd::Refresh);
     }
-    let _ = app.state::<Shared>().audio_tx.send(audio::Cmd::Refresh);
     result.map(|_| state::ui_state(&app))
 }
 
@@ -85,7 +86,6 @@ pub fn repair_audio_effects(app: AppHandle) -> Result<Repaired, String> {
     log::info!("repaired audio effects: {}", if said.is_empty() { "nothing to fix" } else { &said });
     // The settings key may be new again: send the EQ and mic settings.
     state::apply(&app);
-    let _ = app.state::<Shared>().audio_tx.send(audio::Cmd::Refresh);
     Ok(Repaired { state: state::ui_state(&app), done: said.lines().map(str::to_owned).collect() })
 }
 
@@ -98,10 +98,8 @@ pub fn set_eq_apo_installed(app: AppHandle, install: bool) -> Result<UiState, St
     } else {
         elevate::run_elevated(&[elevate::UNINSTALL_EQ_ARG])
     };
-    // Installed: the EQ moves into kit and the headset's goes flat. Removed:
-    // the preset goes back onto the headset.
+    // The shared settings key may be new, and the install state changed.
     state::apply(&app);
-    let _ = app.state::<Shared>().audio_tx.send(audio::Cmd::Refresh);
     result.map(|_| state::ui_state(&app))
 }
 

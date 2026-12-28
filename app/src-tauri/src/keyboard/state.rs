@@ -1,7 +1,8 @@
 //! App-wide keyboard state and the operations that change it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -24,6 +25,7 @@ pub struct Shared {
     /// The keyboard chosen in setup.
     pub model: Mutex<Option<Model>>,
     pub tx: Sender<Cmd>,
+    previewing: AtomicBool,
     pub config_path: PathBuf,
 }
 
@@ -49,11 +51,13 @@ pub fn init(app: &AppHandle, model: Option<Model>) -> tauri::Result<()> {
         status: Mutex::new(device::Status::default()),
         model: Mutex::new(model),
         tx,
+        previewing: AtomicBool::new(false),
         config_path,
     });
     device::spawn(app.clone(), rx, model);
     apply(app, false);
     sync_hook(app);
+    sync_macros(app);
     hotkeys::register(app);
     Ok(())
 }
@@ -66,7 +70,9 @@ pub fn ui_state(app: &AppHandle) -> UiState {
 }
 
 pub fn emit_state(app: &AppHandle) {
-    let _ = app.emit("keyboard-state", ui_state(app));
+    if app.get_webview_window("main").is_some() {
+        let _ = app.emit("keyboard-state", ui_state(app));
+    }
 }
 
 pub fn model(app: &AppHandle) -> Option<Model> {
@@ -87,44 +93,78 @@ fn apply(app: &AppHandle, store: bool) {
         (config.active_preset().clone(), config.idle_off)
     };
     let _ = shared.tx.send(Cmd::Apply { preset: Box::new(preset), idle_off, save: store });
+    shared.previewing.store(false, Ordering::Relaxed);
 }
 
 /// Show `preset` without storing it (slider drags on the NK65).
 pub fn preview(app: &AppHandle, preset: Preset) {
     let shared = app.state::<Shared>();
-    let idle_off = shared.core.lock().unwrap().idle_off;
-    let _ = shared.tx.send(Cmd::Apply { preset: Box::new(preset), idle_off, save: false });
+    let config = shared.core.lock().unwrap();
+    if preset.id != config.active {
+        return;
+    }
+    let _ = shared.tx.send(Cmd::Apply { preset: Box::new(preset), idle_off: config.idle_off, save: false });
+    shared.previewing.store(true, Ordering::Relaxed);
+}
+
+pub fn end_preview(app: &AppHandle) {
+    if app.state::<Shared>().previewing.load(Ordering::Relaxed) {
+        apply(app, false);
+    }
 }
 
 pub fn activate(app: &AppHandle, id: &str) {
-    {
-        let shared = app.state::<Shared>();
-        let mut config = shared.core.lock().unwrap();
-        if !config.presets.iter().any(|p| p.id == id) {
-            return;
-        }
-        config.active = id.to_string();
-        save(&shared, &config);
+    if let Err(err) = select(app, None, Some(id)) {
+        log::warn!("couldn't switch lighting: {err}");
     }
-    apply(app, true);
     tray::refresh(app);
-    emit_state(app);
 }
 
-/// Make a key profile the active one; the worker puts it on the board.
 pub fn activate_profile(app: &AppHandle, id: &str) {
-    {
-        let shared = app.state::<Shared>();
-        let mut config = shared.core.lock().unwrap();
-        if !config.profiles.iter().any(|p| p.id == id) {
-            return;
-        }
-        config.active_profile = id.to_string();
-        save(&shared, &config);
-        let _ = shared.tx.send(Cmd::SyncKeymap);
+    if let Err(err) = select(app, Some(id), None) {
+        log::warn!("couldn't switch key profile: {err}");
     }
     tray::refresh(app);
+}
+
+/// A loadout can change both selections in one write and one window event.
+pub fn select(app: &AppHandle, keys: Option<&str>, lighting: Option<&str>) -> Result<(), String> {
+    let shared = app.state::<Shared>();
+    if shared.status.lock().unwrap().firmware_pending() {
+        return Err("Finish the keyboard firmware update or restore first.".into());
+    }
+    {
+        let mut config = shared.core.lock().unwrap();
+        if keys.is_some_and(|id| !config.profiles.iter().any(|p| p.id == id)) {
+            return Err("The keyboard profile is missing.".into());
+        }
+        if lighting.is_some_and(|id| !config.presets.iter().any(|p| p.id == id)) {
+            return Err("The lighting preset is missing.".into());
+        }
+        let old_keys = config.active_profile.clone();
+        let old_lighting = config.active.clone();
+        if let Some(id) = keys {
+            config.active_profile = id.into();
+        }
+        if let Some(id) = lighting {
+            config.active = id.into();
+        }
+        if let Err(err) = config.save(&shared.config_path) {
+            config.active_profile = old_keys;
+            config.active = old_lighting;
+            return Err(format!("Keyboard settings: {err}"));
+        }
+        if config.active_profile != old_keys {
+            // A toggle might lose the only key that can stop it.
+            crate::mouse::exec::cancel_all(app);
+            let _ = shared.tx.send(Cmd::SyncKeymap);
+        }
+    }
+    if lighting.is_some() {
+        apply(app, true);
+    }
     emit_state(app);
+    Ok(())
 }
 
 pub fn next_profile(app: &AppHandle) {
@@ -150,6 +190,7 @@ pub fn pc_away(app: &AppHandle, away: bool) {
 
 /// Setup picked a different keyboard (or none).
 pub fn set_model(app: &AppHandle, model: Option<Model>) {
+    crate::mouse::exec::cancel_all(app);
     {
         let shared = app.state::<Shared>();
         *shared.model.lock().unwrap() = model;
@@ -172,8 +213,11 @@ pub fn set_model(app: &AppHandle, model: Option<Model>) {
 
 /// Replace the whole config (the UI saves this way) and apply what changed.
 pub fn update_config(app: &AppHandle, mut config: Config) -> Result<(), String> {
-    let exists = macro_exists(app);
-    let (lighting_changed, menu_changed) = {
+    if config.uses_macros() {
+        let ids = macro_ids(app);
+        config.drop_missing_macros(|id| ids.contains(id));
+    }
+    let (lighting_changed, menu_changed, bindings_changed, onboard_changed, shortcuts_changed) = {
         let shared = app.state::<Shared>();
         let mut core = shared.core.lock().unwrap();
         // Only `activate` switches presets, so a save racing a tray click can't undo it.
@@ -184,32 +228,45 @@ pub fn update_config(app: &AppHandle, mut config: Config) -> Result<(), String> 
         config.model = core.model;
         config.adopted = core.adopted;
         // Keymaps change through `set_keys`; this copy may predate a key write.
+        let keymaps: std::collections::HashMap<_, _> = core.profiles.iter().map(|p| (&p.id, &p.keymap)).collect();
         for p in &mut config.profiles {
-            if let Some(old) = core.profiles.iter().find(|q| q.id == p.id) {
-                p.keymap = old.keymap.clone();
+            if let Some(old) = keymaps.get(&p.id) {
+                p.keymap.clone_from(old);
             }
         }
         config.normalize();
-        config.drop_missing_macros(|id| exists.iter().any(|m| m == id));
         config.save(&shared.config_path).map_err(|e| format!("Keyboard settings: {e}"))?;
-        if core.active_key_profile().keymap != config.active_key_profile().keymap {
+        let keymap_changed = core.active_key_profile().keymap != config.active_key_profile().keymap;
+        if keymap_changed {
             let _ = shared.tx.send(Cmd::SyncKeymap);
         }
-        let lighting_changed = core.active_preset() != config.active_preset() || core.idle_off != config.idle_off;
+        // An intermediate preview can be on the board even when the slider
+        // ends up back at its starting value.
+        let lighting_changed = shared.previewing.load(Ordering::Relaxed)
+            || core.active_preset() != config.active_preset() || core.idle_off != config.idle_off;
         let menu_changed = tray_entries(&core) != tray_entries(&config);
-        // A looping macro whose key now does something else couldn't be stopped by it.
-        if core.bindings != config.bindings || core.kit_keys != config.kit_keys {
+        let bindings_changed = core.bindings != config.bindings || core.kit_keys != config.kit_keys || core.switch_keys != config.switch_keys;
+        let onboard_changed = core.onboard != config.onboard;
+        let shortcuts_changed = menu_changed || core.next_profile_hotkey != config.next_profile_hotkey
+            || core.profiles.iter().map(|p| &p.hotkey).ne(config.profiles.iter().map(|p| &p.hotkey));
+        if bindings_changed || keymap_changed {
             crate::mouse::exec::cancel_all(app);
         }
         *core = config;
-        (lighting_changed, menu_changed)
+        (lighting_changed, menu_changed, bindings_changed, onboard_changed, shortcuts_changed)
     };
     if lighting_changed {
         apply(app, true);
     }
-    sync_hook(app);
-    sync_macros(app);
-    hotkeys::register(app);
+    if bindings_changed {
+        sync_hook(app);
+    }
+    if onboard_changed {
+        sync_macros(app);
+    }
+    if shortcuts_changed {
+        hotkeys::register(app);
+    }
     if menu_changed {
         tray::refresh(app);
     }
@@ -219,7 +276,7 @@ pub fn update_config(app: &AppHandle, mut config: Config) -> Result<(), String> 
 /// Take in a settings file made for this keyboard: its config, or what it adds
 /// to the one here. Unlike a UI save this does bring keymaps in.
 pub fn import(app: &AppHandle, mut config: Config, replace: bool) -> Result<(), String> {
-    let exists = macro_exists(app);
+    let ids = macro_ids(app);
     {
         let shared = app.state::<Shared>();
         let mut core = shared.core.lock().unwrap();
@@ -233,8 +290,11 @@ pub fn import(app: &AppHandle, mut config: Config, replace: bool) -> Result<(), 
             config = merged;
         }
         config.normalize();
-        config.drop_missing_macros(|id| exists.iter().any(|m| m == id));
+        config.drop_missing_macros(|id| ids.contains(id));
         config.save(&shared.config_path).map_err(|e| format!("Keyboard settings: {e}"))?;
+        if replace {
+            crate::mouse::exec::cancel_all(app);
+        }
         *core = config;
         // Through a board read: the file may be from before a firmware change.
         let _ = shared.tx.send(Cmd::TakeInKeymap);
@@ -295,23 +355,39 @@ pub fn send(app: &AppHandle, cmd: Cmd) {
 }
 
 /// Change keys of a profile, by keymap index. The active one goes on the board too.
-pub fn set_keys(app: &AppHandle, profile: &str, keys: &[(usize, u16)]) {
+pub fn set_keys(app: &AppHandle, profile: &str, keys: &[(usize, u16)]) -> Result<(), String> {
     let shared = app.state::<Shared>();
+    if *shared.model.lock().unwrap() != Some(Model::Nk65) || shared.status.lock().unwrap().firmware_pending() {
+        return Err("The keyboard isn't ready for key changes.".into());
+    }
     let mut config = shared.core.lock().unwrap();
-    let Some(p) = config.profiles.iter_mut().find(|p| p.id == profile) else { return };
+    let index = config.profiles.iter().position(|p| p.id == profile).ok_or("The key profile is missing.")?;
+    let map = &mut config.profiles[index].keymap;
+    if keys.iter().any(|&(i, _)| i >= map.len()) {
+        return Err("The keyboard layout has changed.".into());
+    }
+    let previous = map.clone();
     for &(i, code) in keys {
-        if let Some(k) = p.keymap.get_mut(i) {
-            *k = code;
-        }
+        map[i] = code;
+    }
+    if *map == previous {
+        return Ok(());
     }
     // The board's copy is older now, so reading it back mustn't undo this.
+    let on_board = config.on_board.clone();
     if config.on_board == profile {
         config.on_board.clear();
     }
-    save(&shared, &config);
+    if let Err(err) = config.save(&shared.config_path) {
+        config.on_board = on_board;
+        config.profiles[index].keymap = previous;
+        return Err(format!("Keyboard settings: {err}"));
+    }
     if config.active_profile == profile {
+        crate::mouse::exec::cancel_all(app);
         let _ = shared.tx.send(Cmd::SyncKeymap);
     }
+    Ok(())
 }
 
 /// Take in the keymap the worker just read from the board.
@@ -340,12 +416,42 @@ pub fn active_keymap(app: &AppHandle) -> (String, Vec<u16>) {
     (p.id.clone(), p.keymap.clone())
 }
 
-/// Record which profile is all on the board ("" while it's being written).
-pub fn set_on_board(app: &AppHandle, id: &str) {
+/// Do not let a partial hardware write look like an intentional edit to
+/// the old profile on the next startup. Persist the marker first.
+pub fn set_on_board(app: &AppHandle, id: &str) -> std::io::Result<()> {
     let shared = app.state::<Shared>();
     let mut config = shared.core.lock().unwrap();
+    save_board_marker(&mut config, &shared.config_path, id)
+}
+
+fn save_board_marker(config: &mut Config, path: &std::path::Path, id: &str) -> std::io::Result<()> {
     if config.on_board != id {
-        config.on_board = id.to_string();
+        let previous = std::mem::replace(&mut config.on_board, id.to_string());
+        if let Err(error) = config.save(path) {
+            config.on_board = previous;
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rejected_hardware_write_marker_keeps_the_last_complete_profile() {
+    let mut config = Config { on_board: "old".into(), ..Default::default() };
+    let path = std::env::temp_dir().join(format!("kit-marker-{}.json", crate::mouse::config::new_id()));
+    config.save(&path).unwrap();
+    assert!(save_board_marker(&mut config, &path.join("bad.json"), "").is_err());
+    assert_eq!(config.on_board, "old");
+    assert_eq!(Config::load(&path).on_board, "old");
+    save_board_marker(&mut config, &path, "").unwrap();
+    assert_eq!(Config::load(&path).on_board, "");
+    std::fs::remove_file(path).unwrap();
+}
+
+pub fn keymap_written(app: &AppHandle, id: &str, keymap: &[u16]) {
+    let shared = app.state::<Shared>();
+    let mut config = shared.core.lock().unwrap();
+    if config.mark_written(id, keymap) {
         save(&shared, &config);
     }
 }
@@ -367,22 +473,30 @@ pub fn hotkeys(app: &AppHandle) -> Vec<(String, Option<String>, String)> {
 
 /// Mouse macros were edited or deleted: drop stale bindings, rewrite onboard copies.
 pub fn macros_changed(app: &AppHandle) {
-    let exists = macro_exists(app);
-    {
-        let shared = app.state::<Shared>();
+    let shared = app.state::<Shared>();
+    if !shared.core.lock().unwrap().uses_macros() {
+        return;
+    }
+    let ids = macro_ids(app);
+    let (changed, sync) = {
         let mut config = shared.core.lock().unwrap();
-        let before = config.clone();
-        config.drop_missing_macros(|id| exists.iter().any(|m| m == id));
-        if *config != before {
+        let sync = !config.onboard.is_empty();
+        let changed = config.drop_missing_macros(|id| ids.contains(id));
+        if changed {
             save(&shared, &config);
         }
+        (changed, sync)
+    };
+    if sync {
+        sync_macros(app);
     }
-    sync_hook(app);
-    sync_macros(app);
-    emit_state(app);
+    if changed {
+        sync_hook(app);
+        emit_state(app);
+    }
 }
 
-fn macro_exists(app: &AppHandle) -> Vec<String> {
+fn macro_ids(app: &AppHandle) -> HashSet<String> {
     let shared = app.state::<crate::mouse::state::Shared>();
     let core = shared.core.lock().unwrap();
     core.config.macros.iter().map(|m| m.id.clone()).collect()
@@ -434,17 +548,17 @@ fn sync_macros(app: &AppHandle) {
     }
     let slots = shared.core.lock().unwrap().onboard.clone();
     if slots.is_empty() {
+        // The worker may still be holding a write for a disconnected board.
+        let _ = shared.tx.send(Cmd::Macros(BTreeMap::new()));
         return;
     }
-    let macros: Vec<Macro> = {
+    let owned: BTreeMap<u8, Vec<u8>> = {
         let mouse = app.state::<crate::mouse::state::Shared>();
         let core = mouse.core.lock().unwrap();
-        core.config.macros.clone()
+        slots.into_iter()
+            .filter_map(|(slot, id)| core.config.macro_by_id(&id).map(|m| (slot, encode_onboard(m))))
+            .collect()
     };
-    let owned: BTreeMap<u8, Vec<u8>> = slots
-        .into_iter()
-        .filter_map(|(slot, id)| macros.iter().find(|m| m.id == id).map(|m| (slot, encode_onboard(m))))
-        .collect();
     let _ = shared.tx.send(Cmd::Macros(owned));
 }
 

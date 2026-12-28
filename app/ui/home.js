@@ -66,13 +66,12 @@ changeFields["quick-dpi"] = async (el) => {
 };
 
 function curvePreview(p) {
-  const coeff = heardBands(p).map(coeffs);
-  const points = Array.from({ length: 65 }, (_, i) => {
-    const freq = F_MIN * Math.pow(F_MAX / F_MIN, i / 64);
-    const gain = coeff.reduce((sum, c) => sum + bandDb(c, freq), 0);
-    return `${i},${(16 - clamp(gain, -10, 10) * 1.4).toFixed(1)}`;
-  });
-  return `<svg class="curve-preview" viewBox="0 0 64 32"><path d="M0 16h64" stroke="var(--rule-3)" stroke-dasharray="2 3"/><polyline points="${points.join(" ")}"/></svg>`;
+  const eq = eqResponse(p);
+  if (!eq.preview) {
+    const points = Array.from(homeSamples(eq), (gain, i) => `${i},${(16 - clamp(gain, -10, 10) * 1.4).toFixed(1)}`);
+    eq.preview = `<svg class="curve-preview" viewBox="0 0 64 32"><path d="M0 16h64" stroke="var(--rule-3)" stroke-dasharray="2 3"/><polyline points="${points.join(" ")}"/></svg>`;
+  }
+  return eq.preview;
 }
 
 function homeChoice(key, preview = "", caption = "") {

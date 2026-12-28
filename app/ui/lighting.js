@@ -373,14 +373,23 @@ const kitSpeed = (ctx) => 0.25 + (1.75 * ctx.speed) / 255;
 const kitTime = (ctx) => ((ctx.t % 65536000) / 1000) * kitSpeed(ctx);
 const c01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
 const smooth = (x) => ((x = c01(x)), x * x * (3 - 2 * x));
-const kitDist = (l, x, y) => Math.hypot(l.x - x, l.y - y);
+// A press and an LED are both at fixed positions on the matrix. Lazily fill
+// one row per pressed key and reuse it for the lifetime of the layout.
+const pressDistances = [];
+function kitDist(l, hit) {
+  const row = pressDistances[hit.i] ??= NK65_LEDS.map((o) => Math.hypot(o.x - hit.x, o.y - hit.y));
+  return row[l.i];
+}
 // `t` of the way from color 1 to color 2 at full value, `v` of the set brightness (kit_px).
 function kitPx(ctx, t, v) {
   t = c01(t);
-  const c = ctx.c1.map((a, i) => a + (ctx.c2[i] - a) * t);
-  const m = Math.max(...c);
+  const { c1, c2 } = ctx;
+  const r = c1[0] + (c2[0] - c1[0]) * t;
+  const g = c1[1] + (c2[1] - c1[1]) * t;
+  const b = c1[2] + (c2[2] - c1[2]) * t;
+  const m = Math.max(r, g, b);
   const k = m > 0 ? (CURVE[ctx.v] * c01(v)) / m : 0;
-  return c.map((x) => Math.floor(x * k + 0.5));
+  return [Math.floor(r * k + 0.5), Math.floor(g * k + 0.5), Math.floor(b * k + 0.5)];
 }
 const kitLift = (ctx, a) => ctx.bg + (1 - ctx.bg) * a;
 const kitSet = (ctx, hue, sat, v) => qmkRgb(ctx.h + Math.trunc(hue), Math.floor(ctx.s * c01(sat)), Math.floor(ctx.v * c01(v)));
@@ -393,7 +402,7 @@ const KITFW_DRAW = [
       const r = (hit.tick / 1000) * speed;
       const fade = 1 - r / 160;
       if (fade <= 0) continue;
-      const off = Math.abs(kitDist(l, hit.x, hit.y) - r);
+      const off = Math.abs(kitDist(l, hit) - r);
       if (off >= 20) continue;
       const a = smooth(1 - off / 20) * fade * fade;
       if (a > best) [best, travel] = [a, r / 160];
@@ -408,7 +417,7 @@ const KITFW_DRAW = [
       const r = (hit.tick / 1000) * speed;
       const fade = 1 - r / 200;
       if (fade <= 0) continue;
-      const d = kitDist(l, hit.x, hit.y);
+      const d = kitDist(l, hit);
       const off = Math.abs(d - r);
       if (off >= 11) continue;
       const a = smooth(1 - off / 11) * fade * fade;
@@ -425,7 +434,7 @@ const KITFW_DRAW = [
       const amp = Math.exp((-age * sp) / 1.4);
       if (amp < 0.01) continue;
       const radius = 8 + 34 * (1 - Math.exp(-age * sp * 2.5));
-      const a = smooth((radius - kitDist(l, hit.x, hit.y)) / 14 + 0.5) * amp;
+      const a = smooth((radius - kitDist(l, hit)) / 14 + 0.5) * amp;
       if (a <= 0) continue;
       sum += a;
       tsum += a * hash01(hit.i, 3);
@@ -438,7 +447,7 @@ const KITFW_DRAW = [
     for (const hit of ctx.hits) {
       const amp = Math.exp(-hit.tick / 1000 / tau);
       if (amp < 0.01) continue;
-      const near = c01(1 - (kitDist(l, hit.x, hit.y) - 4) / 18);
+      const near = c01(1 - (kitDist(l, hit) - 4) / 18);
       best = Math.max(best, amp * near * near);
     }
     return kitPx(ctx, 1 - best, kitLift(ctx, best));
@@ -556,6 +565,18 @@ function simDraw(effect, kitFirst) {
   return RGBM_DRAW[effect] || null;
 }
 
+// The host effects and QMK's Off, Solid, Breathing, Cycle and Hue breathing
+// draw the same color on every LED. Compute that color once per frame.
+const wholeBoardDraws = new Set(["board", RGBM_DRAW[0], RGBM_DRAW[1], RGBM_DRAW[5], RGBM_DRAW[12], RGBM_DRAW[25]]);
+
+// Generate presses only for effects that consume them. The three host
+// effects are listed under "From kit" instead of "Typing".
+function typingEffect(effect, kitFirst) {
+  if (effect >= 200) return effect <= 202;
+  const card = kitFirst != null && effect >= kitFirst ? KITFW_FX[effect - kitFirst] : fxCard(RGBM_FX, effect);
+  return card?.group === "typing";
+}
+
 class LightSim {
   constructor() {
     this.hits = [];
@@ -591,11 +612,10 @@ class LightSim {
       this.nextType = 900 + Math.random() * 1400;
     }
   }
-  // Advance by dt ms and return each LED's [r, g, b] (LED order).
-  step(dt, p, kitFirst, kitFw, typing = true) {
-    simCurve = kitFw >= 4;
-    if (p.effect !== this.effect) {
-      this.effect = p.effect;
+  // Advance without rendering. Thumbnails only need the final frame.
+  advance(dt, effect, typing) {
+    if (effect !== this.effect) {
+      this.effect = effect;
       this.state = { heat: this.state.heat };
     }
     this.t += dt;
@@ -603,15 +623,22 @@ class LightSim {
     // Typing heatmap cools by 1 every 25 ms.
     const heat = this.state.heat;
     if (heat) for (let i = 0; i < heat.length; i++) heat[i] = Math.max(0, heat[i] - dt / 25);
-    if (p.effect === 32) this.rain(dt);
+    if (effect === 32) this.rain(dt);
+  }
+  // Advance by dt ms and return each LED's [r, g, b] (LED order).
+  step(dt, p, kitFirst, kitFw, typing = true) {
+    this.advance(dt, p.effect, typing);
+    simCurve = kitFw >= 4;
     const draw = simDraw(p.effect, kitFirst);
+    this.wholeBoard = wholeBoardDraws.has(draw);
     if (draw === "board") {
       const presses = this.presses;
       this.presses = 0;
       const c = kitBoardFrame(this.state, p, dt / 1000, this.t / 1000, presses);
-      return NK65_LEDS.map(() => c);
+      return Array(NK65_LEDS.length).fill(c);
     }
     this.presses = 0;
+    for (const hit of this.hits) hit.tick = Math.min(65535, this.t - hit.at);
     const [h, s] = hueSat(p.color1);
     const speed = Math.round((p.speed * 255) / 100);
     const [h2, s2] = hueSat(p.color2);
@@ -623,11 +650,12 @@ class LightSim {
       h,
       s: rainbowFx(p.effect, kitFirst) ? 255 : s,
       v: Math.round((p.brightness * 255) / 100),
-      speed: p.effect === 2 ? u8(hueSat(p.color2)[0] - h) : speed,
-      hits: this.hits.map((x) => ({ ...x, tick: Math.min(65535, this.t - x.at) })),
+      speed: p.effect === 2 ? u8(h2 - h) : speed,
+      hits: this.hits,
       state: this.state,
       kitFw,
     };
+    if (this.wholeBoard) return Array(NK65_LEDS.length).fill(draw(ctx));
     return NK65_LEDS.map((l) => (draw ? draw(ctx, l) : [0, 0, 0]));
   }
   // Digital rain: QMK's drop and decay steps, at the firmware's ~60 frames a second.
@@ -665,28 +693,38 @@ const rainbowFx = (effect, kitFirst) => (effect >= 12 && effect <= 22) || effect
 
 // An LED's drive level (0-255, linear light) as a screen color: the LED's
 // light output follows its PWM level, a screen's follows sRGB.
-const ledHex = (rgb) => "#" + rgb.map((v) => Math.round(255 * Math.pow(clamp(v, 0, 255) / 255, 1 / 2.2)).toString(16).padStart(2, "0")).join("");
+const ledChannel = Array.from({ length: 256 }, (_, v) => Math.round(255 * Math.pow(v / 255, 1 / 2.2)).toString(16).padStart(2, "0"));
+const ledHex = ([r, g, b]) => "#" + ledChannel[r] + ledChannel[g] + ledChannel[b];
 
 // ---------- thumbnails for the effect picker ----------
-// A small picture of the board: `colorOf(key)` gives each key's screen color (or null for dark).
+// Keep recently used cards across tab switches and undo. A long editing
+// session evicts one old picture at a time, never the entire picker.
 const thumbCache = new Map();
-function drawThumb(cacheKey, L, colorOf, w = 112) {
-  if (thumbCache.has(cacheKey)) return thumbCache.get(cacheKey);
+const THUMB_LIMIT = 128;
+let thumbCanvas;
+function drawThumb(cacheKey, L, colors, w = 112) {
+  const cached = thumbCache.get(cacheKey);
+  if (cached) {
+    thumbCache.delete(cacheKey);
+    thumbCache.set(cacheKey, cached);
+    return cached;
+  }
+  const leds = colors();
   const h = Math.round((w * L.h) / L.w);
-  const cv = document.createElement("canvas");
-  cv.width = w;
-  cv.height = h;
-  const g = cv.getContext("2d");
+  const cv = thumbCanvas ??= document.createElement("canvas");
+  if (cv.width !== w) cv.width = w;
+  if (cv.height !== h) cv.height = h;
+  const g = cv.getContext("2d", { willReadFrequently: true });
   g.fillStyle = "#0c0d0f";
   g.fillRect(0, 0, w, h);
   const kw = w / L.w;
   const kh = h / L.h;
-  for (const k of L.keys) {
-    g.fillStyle = colorOf(k) || "#000000";
+  for (const [i, k] of L.keys.entries()) {
+    g.fillStyle = leds[i] || "#000000";
     g.fillRect(Math.round(k.x * kw), Math.round(k.y * kh), Math.max(1, Math.round(k.w * kw) - 1), Math.max(1, Math.round(kh) - 1));
   }
   const url = cv.toDataURL();
-  if (thumbCache.size > 400) thumbCache.clear();
+  if (thumbCache.size >= THUMB_LIMIT) thumbCache.delete(thumbCache.keys().next().value);
   thumbCache.set(cacheKey, url);
   return url;
 }
@@ -694,28 +732,29 @@ function drawThumb(cacheKey, L, colorOf, w = 112) {
 // The NK65 a moment into `effect`, a few presses in, as the simulation draws it.
 function fxThumb(effect, p, kitFirst, kitFw) {
   const key = ["nk", effect, p.color1, p.color2, p.speed, p.background, kitFirst, kitFw].join("|");
-  if (thumbCache.has(key)) return thumbCache.get(key);
-  const q = { ...p, effect, brightness: 100 };
-  let leds;
+  return drawThumb(key, LAYOUT.nk65, () => {
+    const leds = thumbFrame(effect, p, kitFirst, kitFw);
+    return LAYOUT.nk65.keys.map((k) => ledHex(leds[LED_BY_ID.get(k.id).i]));
+  });
+}
+
+function thumbFrame(effect, p, kitFirst, kitFw) {
   if (effect >= 200) {
     // One color for the whole board at a time: show the colors it moves between, left to right.
     const [h1, s1] = hueSat(p.color1);
     const two = KIT_FX.find((f) => f.id === effect)?.color === "two";
     const cols = effect === 202 ? [0, 40, 80, 120, 160, 200].map((dh) => qmkRgb(h1 + dh, Math.max(s1, 200), 255)) : two ? [p.color1, p.color2].map((x) => qmkRgb(...hueSat(x), 255)) : [qmkRgb(h1, s1, 255)];
-    leds = NK65_LEDS.map((l) => cols[Math.min(cols.length - 1, Math.floor((l.x / 225) * cols.length))]);
-  } else {
-    const sim = new LightSim();
-    // Moving effects are shown a few seconds in, presses over the last 0.6 s.
-    sim.step(4000, q, kitFirst, kitFw, false);
-    for (const id of ["2,3", "1,8", "2,11", "3,5"]) {
-      sim.hit(id);
-      sim.step(170, q, kitFirst, kitFw, false);
-    }
-    if (effect === 32) for (let i = 0; i < 300; i++) sim.step(16, q, kitFirst, kitFw, false);
-    leds = sim.step(effect === 31 ? 300 : 120, q, kitFirst, kitFw, false);
+    return NK65_LEDS.map((l) => cols[Math.min(cols.length - 1, Math.floor((l.x / 225) * cols.length))]);
   }
-  return drawThumb(key, LAYOUT.nk65, (k) => {
-    const l = LED_BY_ID.get(k.id);
-    return l ? ledHex(leds[l.i]) : null;
-  });
+  const q = { ...p, effect, brightness: 100 };
+  const sim = new LightSim();
+  // Rain advances internally in 16 ms steps. Run the full warmup in one go.
+  if (effect === 32) return sim.step(9600, q, kitFirst, kitFw, false);
+  if (!typingEffect(effect, kitFirst)) return sim.step(4800, q, kitFirst, kitFw, false);
+  sim.advance(4000, effect, false);
+  for (const id of ["2,3", "1,8", "2,11", "3,5"]) {
+    sim.hit(id);
+    sim.advance(170, effect, false);
+  }
+  return sim.step(effect === 31 ? 300 : 120, q, kitFirst, kitFw, false);
 }

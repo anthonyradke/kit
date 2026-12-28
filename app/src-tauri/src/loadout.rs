@@ -13,6 +13,7 @@ use crate::{headset, keyboard, mouse, setup};
 pub struct Loadout {
     pub id: String,
     pub name: String,
+    pub hotkey: Option<String>,
     pub mouse: Option<String>,
     pub keyboard: Option<Model>,
     pub keys: Option<String>,
@@ -120,25 +121,63 @@ impl Loadout {
     }
 }
 
+pub fn hotkeys(app: &AppHandle) -> Vec<(String, String, String)> {
+    // The mouse initializes before the other workers. Keyboard startup
+    // registers shortcuts again once all three states are available.
+    if app.try_state::<keyboard::state::Shared>().is_none() || !setup::has_loadout_hotkeys(app) {
+        return Vec::new();
+    }
+    let mut now = Snapshot::read(app);
+    // A temporary firmware lock is checked again on activation. Missing
+    // profiles or a different board must not take a global shortcut.
+    now.keyboard_busy = false;
+    now.devices.loadouts.iter().filter_map(|item| {
+        let chord = item.hotkey.as_ref()?;
+        item.changes(&now).ok()?;
+        Some((chord.clone(), item.id.clone(), format!("{} (loadout)", item.name)))
+    }).collect()
+}
+
+#[derive(Debug, PartialEq)]
+enum Selection<'a> {
+    Mouse(&'a str),
+    Keyboard(Option<&'a str>, Option<&'a str>),
+    Headset(&'a str),
+}
+
+impl Changes<'_> {
+    fn apply(&self, mut select: impl FnMut(Selection<'_>) -> Result<(), String>) -> Result<(), String> {
+        let keyboard = self.keys.is_some() || self.lighting.is_some();
+        let devices = [
+            self.mouse.map(Selection::Mouse),
+            keyboard.then_some(Selection::Keyboard(self.keys, self.lighting)),
+            self.headset.map(Selection::Headset),
+        ];
+        for (i, device) in devices.into_iter().flatten().enumerate() {
+            if let Err(err) = select(device) {
+                return Err(if i == 0 { err } else { format!("{err} Earlier device changes were saved.") });
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn activate(app: &AppHandle, id: &str) -> Result<(), String> {
     let now = Snapshot::read(app);
     let loadout = now.devices.loadouts.iter().find(|l| l.id == id).ok_or("This loadout no longer exists.")?;
     let changes = loadout.changes(&now)?;
     // Reapplying the same mouse profile would cancel running macros and
     // reset a temporary DPI stage. Avoid needless writes to the board too.
-    if let Some(id) = changes.mouse {
-        mouse::state::activate(app, id);
+    if changes == Changes::default() {
+        return Ok(());
     }
-    if let Some(id) = changes.keys {
-        keyboard::state::activate_profile(app, id);
-    }
-    if let Some(id) = changes.lighting {
-        keyboard::state::activate(app, id);
-    }
-    if let Some(id) = changes.headset {
-        headset::state::activate(app, id);
-    }
-    Ok(())
+    let result = changes.apply(|device| match device {
+        Selection::Mouse(id) => mouse::state::select_profile(app, id),
+        Selection::Keyboard(keys, lighting) => keyboard::state::select(app, keys, lighting),
+        Selection::Headset(id) => headset::state::select_preset(app, id),
+    });
+    crate::tray::refresh(app);
+    result
 }
 
 #[tauri::command]
@@ -149,6 +188,32 @@ pub fn activate_loadout(app: AppHandle, id: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untouched_profiles_still_match_after_restarting_offline() {
+        let dir = std::env::temp_dir().join(format!("kit-loadout-{}", mouse::config::new_id()));
+        let mouse_path = dir.join("mouse.json");
+        let keys_path = dir.join("keyboard.json");
+        let mouse = mouse::config::Config::load(&mouse_path);
+        let keys = keyboard::config::Config::load(&keys_path);
+        let item = Loadout {
+            mouse: Some(mouse.active.clone()),
+            keyboard: Some(keys.model),
+            keys: Some(keys.active_profile.clone()),
+            lighting: Some(keys.active.clone()),
+            ..Default::default()
+        };
+        crate::store::save_if_missing(&mouse_path, &mouse).unwrap();
+        crate::store::save_if_missing(&keys_path, &keys).unwrap();
+        // A later app save must leave an existing device file alone.
+        crate::store::save_if_missing(&mouse_path, &mouse::config::Config::default()).unwrap();
+        let after = keyboard::config::Config::load(&keys_path);
+        assert_eq!(item.mouse, Some(mouse::config::Config::load(&mouse_path).active));
+        assert_eq!(item.keys, Some(after.active_profile));
+        assert_eq!(item.lighting, Some(after.active));
+        assert!(crate::store::save_if_missing(&keys_path.join("bad.json"), &keys).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn example() -> (Loadout, Snapshot) {
         let choices = || Choices { items: vec![("a".into(), "First".into()), ("b".into(), "Second".into())], active: "a".into() };
@@ -169,6 +234,7 @@ mod tests {
         let loadout = Loadout {
             id: "one".into(),
             name: "Games".into(),
+            hotkey: Some("Ctrl+Alt+Digit3".into()),
             mouse: Some("a".into()),
             keyboard: Some(Model::Nk65),
             keys: Some("b".into()),
@@ -186,6 +252,30 @@ mod tests {
         let json = serde_json::to_value(&config).unwrap();
         assert_eq!(json["loadouts"][0]["keyboard"], "nk65");
         assert_eq!(serde_json::from_value::<setup::AppConfig>(json).unwrap(), config);
+    }
+
+    #[test]
+    fn older_loadouts_have_no_hotkey() {
+        let item: Loadout = serde_json::from_str(r#"{"id":"desk","name":"Desk","mouse":"one"}"#).unwrap();
+        assert_eq!(item.hotkey, None);
+    }
+
+    #[test]
+    fn one_keyboard_write_and_no_false_success_after_a_failed_save() {
+        let changes = Changes { mouse: Some("m"), keys: Some("k"), lighting: Some("l"), headset: Some("h") };
+        let mut calls = 0;
+        let result = changes.apply(|device| {
+            calls += 1;
+            match device {
+                Selection::Mouse("m") => Ok(()),
+                Selection::Keyboard(Some("k"), Some("l")) => Err("Disk full.".into()),
+                _ => panic!("unexpected change: {device:?}"),
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(result, Err("Disk full. Earlier device changes were saved.".into()));
+        assert_eq!(changes.apply(|_| Err("Read only.".into())), Err("Read only.".into()));
+        assert!(Changes::default().apply(|_| panic!("unchanged device")).is_ok());
     }
 
     #[test]

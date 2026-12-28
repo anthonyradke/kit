@@ -15,6 +15,16 @@ pub const NEXT_PROFILE: &str = "next";
 /// VIA protocol 12 renumbered the keycodes past the basic ones.
 const NEW_KEYCODES_FROM: u16 = 12;
 
+/// Use the same translation for a firmware backup and the other saved profiles.
+/// A key without an equivalent keeps the destination firmware's default.
+pub(super) fn translate_keycode(code: u16, from: u16, to: u16) -> Option<u16> {
+    match (from >= NEW_KEYCODES_FROM, to >= NEW_KEYCODES_FROM) {
+        (false, true) if from != 0 => via::keycodes::upgrade(code),
+        (true, false) if !matches!(code, 0x0000..=0x1FFF | 0x4000..=0x4FFF) => None,
+        _ => Some(code),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Model {
@@ -189,15 +199,61 @@ impl Config {
         }
     }
 
+    fn can_adopt_protocol(&self) -> bool {
+        self.keymap_protocol == 0 && self.profiles.iter().all(|p| p.keymap.is_empty())
+    }
+
+    pub fn can_add_keymaps(&self, other: &Config) -> bool {
+        self.can_adopt_protocol() || (self.keymap_protocol >= NEW_KEYCODES_FROM) == (other.keymap_protocol >= NEW_KEYCODES_FROM)
+    }
+
+    /// Add keeps this PC's bindings. An imported keymap must never silently
+    /// turn an ordinary key into a local macro or switch to the wrong profile.
+    pub fn check_add(&self, other: &Config) -> Result<(), String> {
+        if !self.can_add_keymaps(other) {
+            return Ok(());
+        }
+        let ids: std::collections::HashSet<_> = self.profiles.iter().map(|p| &p.id).collect();
+        let modern = other.keymap_protocol >= NEW_KEYCODES_FROM;
+        let first_macro = if modern { 0x7700 } else { 0x5f12 };
+        for p in other.profiles.iter().filter(|p| !ids.contains(&p.id)) {
+            for &code in &p.keymap {
+                let conflict = |key: String| {
+                    format!("Can't add key profile “{}”. {key} has a different assignment on this PC. Leave Keyboard unchecked to add the other devices.", p.name)
+                };
+                // Modified, layer-tap and mod-tap keys all keep the usage
+                // in the low byte. Mod-tap moved in VIA protocol 12.
+                let usage = code & 0xff;
+                let mod_tap = if modern { 0x2000..=0x3fff } else { 0x6000..=0x7fff };
+                if (matches!(code, 0..=0x1fff | 0x4000..=0x4fff) || mod_tap.contains(&code)) && (0x68..=0x73).contains(&usage) {
+                    let i = (usage - 0x68) as usize;
+                    if self.kit_keys.get(i) != other.kit_keys.get(i) || self.switch_keys.get(i) != other.switch_keys.get(i) {
+                        return Err(conflict(format!("F{}", 13 + i)));
+                    }
+                } else if (first_macro..first_macro + 32).contains(&code) {
+                    let slot = (code - first_macro) as u8;
+                    if self.onboard.get(&slot) != other.onboard.get(&slot) {
+                        return Err(conflict(format!("Onboard macro M{slot}")));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Add the lighting presets and key profiles of `other` (the same keyboard)
     /// that this config lacks, without their shortcuts.
     pub fn add_from(&mut self, mut other: Config) {
-        add_items(&mut self.presets, other.presets, |p| &mut p.id, |p| &mut p.name);
-        // Keymaps only carry over between boards that number keycodes the same way.
-        let numbering = |protocol| protocol >= NEW_KEYCODES_FROM;
-        if numbering(self.keymap_protocol) == numbering(other.keymap_protocol) {
+        let compatible = self.can_add_keymaps(&other);
+        add_items(&mut self.presets, other.presets, |p| (&p.id, &p.name), |p| (&mut p.id, &mut p.name));
+        if compatible {
+            // A new install may not have seen the board yet. Record the source
+            // numbering so board_read can translate it on first connection.
+            if self.can_adopt_protocol() {
+                self.keymap_protocol = other.keymap_protocol;
+            }
             other.profiles.iter_mut().for_each(|p| p.hotkey = None);
-            add_items(&mut self.profiles, other.profiles, |p| &mut p.id, |p| &mut p.name);
+            add_items(&mut self.profiles, other.profiles, |p| (&p.id, &p.name), |p| (&mut p.id, &mut p.name));
         }
     }
 
@@ -269,15 +325,25 @@ impl Config {
         self.bindings.dedup_by_key(|b| b.usage);
     }
 
-    /// Forget macros that were deleted.
-    pub fn drop_missing_macros(&mut self, exists: impl Fn(&str) -> bool) {
+    pub fn uses_macros(&self) -> bool {
+        !self.onboard.is_empty() || self.kit_keys.iter().any(Option::is_some)
+            || self.bindings.iter().any(|b| matches!(&b.action, Action::Macro { id } if !id.is_empty()))
+    }
+
+    /// Forget deleted macros. Report whether the keyboard needs saving,
+    /// without cloning its presets and keymaps for every edited macro.
+    pub fn drop_missing_macros(&mut self, exists: impl Fn(&str) -> bool) -> bool {
+        let before = self.onboard.len() + self.bindings.len();
+        let mut changed = false;
         for k in &mut self.kit_keys {
             if k.as_deref().is_some_and(|id| !exists(id)) {
                 *k = None;
+                changed = true;
             }
         }
         self.onboard.retain(|_, id| exists(id));
         self.bindings.retain(|b| !matches!(&b.action, Action::Macro { id } if !id.is_empty() && !exists(id)));
+        changed || self.onboard.len() + self.bindings.len() != before
     }
 
     pub fn active_preset(&self) -> &Preset {
@@ -292,21 +358,12 @@ impl Config {
     /// and it's the newest copy of the profile it holds (VIA can edit it, and
     /// so can kit on another computer).
     pub fn board_read(&mut self, board: &[u16], protocol: u16) {
-        let upgrade = self.keymap_protocol != 0 && self.keymap_protocol < NEW_KEYCODES_FROM && protocol >= NEW_KEYCODES_FROM;
-        let downgrade = self.keymap_protocol >= NEW_KEYCODES_FROM && protocol < NEW_KEYCODES_FROM;
+        let previous = self.keymap_protocol;
         self.keymap_protocol = protocol;
         for p in self.profiles.iter_mut().filter(|p| !p.keymap.is_empty()) {
-            if upgrade {
-                for (i, code) in p.keymap.iter_mut().enumerate() {
-                    *code = via::keycodes::upgrade(*code).or(board.get(i).copied()).unwrap_or(*code);
-                }
-            }
-            // Only the keycodes both numberings share can go back; the rest keep the firmware's default.
-            if downgrade {
-                for (i, code) in p.keymap.iter_mut().enumerate() {
-                    if !matches!(*code, 0x0000..=0x1FFF | 0x4000..=0x4FFF) {
-                        *code = board.get(i).copied().unwrap_or(*code);
-                    }
+            if previous != protocol {
+                for (code, &default) in p.keymap.iter_mut().zip(board) {
+                    *code = translate_keycode(*code, previous, protocol).unwrap_or(default);
                 }
             }
             // Firmware can change the number of layers.
@@ -320,6 +377,16 @@ impl Config {
                 p.keymap = board.to_vec();
             }
         }
+    }
+
+    /// A write can finish while an import or key edit is replacing the
+    /// profile. Only a matching snapshot may make the board authoritative.
+    pub fn mark_written(&mut self, id: &str, written: &[u16]) -> bool {
+        if self.on_board == id || !self.profiles.iter().any(|p| p.id == id && p.keymap == written) {
+            return false;
+        }
+        self.on_board = id.to_string();
+        true
     }
 
     /// What has to change on a board holding `board` so it holds `keymap`.
@@ -383,6 +450,65 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_macro_only_changes_bindings_when_a_target_disappears() {
+        let mut config = Config::default();
+        assert!(!config.uses_macros());
+        config.kit_keys[1] = Some("keep".into());
+        config.onboard.insert(3, "gone".into());
+        config.bindings.push(Binding { usage: 4, action: Action::Macro { id: "gone".into() } });
+        assert!(config.uses_macros());
+        assert!(!config.drop_missing_macros(|_| true));
+        assert!(config.drop_missing_macros(|id| id == "keep"));
+        assert!(config.onboard.is_empty() && config.bindings.is_empty());
+        assert_eq!(config.kit_keys[1].as_deref(), Some("keep"));
+        assert!(config.drop_missing_macros(|_| false));
+        assert!(!config.uses_macros());
+    }
+
+    #[test]
+    fn adding_rejects_conflicting_bindings_only_for_keys_that_would_be_imported() {
+        let mut here = Config { keymap_protocol: 13, ..Config::default() };
+        here.kit_keys[0] = Some("local".into());
+        here.switch_keys[11] = Some(NEXT_PROFILE.into());
+        here.onboard.insert(1, "local".into());
+        let mut file = Config { keymap_protocol: 13, ..Config::default() };
+        file.profiles = vec![profile("new", &[4, 5, 6, 0x7700])];
+        assert_eq!(here.check_add(&file), Ok(()));
+        for (code, key) in [(0x68, "F13"), (0x0168, "F13"), (0x2268, "F13"), (0x4173, "F24"), (0x7701, "M1")] {
+            file.profiles[0].keymap = vec![code];
+            assert!(here.check_add(&file).unwrap_err().contains(key));
+        }
+        file.profiles[0].id = here.profiles[0].id.clone();
+        assert!(here.check_add(&file).is_ok());
+        file.profiles[0] = profile("new", &[0x5f13]);
+        file.keymap_protocol = 9;
+        assert!(here.check_add(&file).is_ok());
+        here.keymap_protocol = 9;
+        assert!(here.check_add(&file).unwrap_err().contains("M1"));
+        file.onboard = here.onboard.clone();
+        assert!(here.check_add(&file).is_ok());
+        file.profiles[0].keymap = vec![0x6268];
+        assert!(here.check_add(&file).unwrap_err().contains("F13"));
+        file.profiles[0].keymap = vec![0x2268];
+        assert!(here.check_add(&file).is_ok());
+    }
+
+    #[test]
+    fn adding_to_an_unseen_board_keeps_the_source_numbering() {
+        let mut fresh = Config::default();
+        let mut file = Config { keymap_protocol: 13, ..with_profiles("b", "b", vec![profile("b", &[0x2268, 6])]) };
+        file.kit_keys[0] = Some("remote".into());
+        assert!(fresh.check_add(&file).unwrap_err().contains("F13"));
+        file.profiles[0].keymap[0] = 0x5221;
+        assert!(fresh.can_add_keymaps(&file));
+        fresh.add_from(file);
+        assert_eq!(fresh.keymap_protocol, 13);
+        assert_eq!(keymap(&fresh, "b"), [0x5221, 6]);
+        fresh.board_read(&[0x5101, 5], 9);
+        assert_eq!(keymap(&fresh, "b"), [0x5101, 6]);
+    }
+
+    #[test]
     fn adding_keeps_what_is_here_and_skips_keymaps_in_other_numbering() {
         let mine = KeyProfile { hotkey: Some("Ctrl+1".into()), ..profile("a", &[1]) };
         let mut config = Config { keymap_protocol: 13, ..with_profiles("a", "a", vec![mine.clone()]) };
@@ -393,7 +519,9 @@ mod tests {
         other.presets[0].name = "Theirs".into();
 
         let mut older = config.clone();
-        older.add_from(Config { keymap_protocol: 9, ..other.clone() });
+        let incompatible = Config { keymap_protocol: 9, ..other.clone() };
+        assert!(!older.can_add_keymaps(&incompatible));
+        older.add_from(incompatible);
         assert_eq!(older.profiles.len(), 1);
 
         config.add_from(other);
@@ -436,6 +564,19 @@ mod tests {
         assert_eq!(keymap(&c, "b"), [1, 2]);
         assert_eq!(keymap(&c, "c"), [9, 9]);
         assert_eq!(c.keymap_protocol, 13);
+    }
+
+    #[test]
+    fn an_old_write_cannot_make_a_replacement_profile_read_the_old_keys() {
+        let mut config = with_profiles("", "a", vec![profile("a", &[4, 5])]);
+        let written = config.active_key_profile().keymap.clone();
+        config.profiles[0].keymap = vec![6, 7];
+        assert!(!config.mark_written("a", &written));
+        config.board_read(&written, 13);
+        assert_eq!(config.active_key_profile().keymap, [6, 7]);
+        assert!(config.mark_written("a", &[6, 7]));
+        assert!(!config.mark_written("a", &[6, 7]));
+        assert_eq!(config.on_board, "a");
     }
 
     #[test]

@@ -20,9 +20,8 @@ pub fn keyboard_state(app: AppHandle) -> UiState {
 }
 
 #[tauri::command]
-pub fn keyboard_save(app: AppHandle, config: Config) -> Result<UiState, String> {
-    state::update_config(&app, config)?;
-    Ok(state::ui_state(&app))
+pub fn keyboard_save(app: AppHandle, config: Config) -> Result<(), String> {
+    state::update_config(&app, config)
 }
 
 #[tauri::command]
@@ -45,8 +44,8 @@ pub fn activate_key_profile(app: AppHandle, id: String) -> UiState {
 /// Change keys of an NK65 profile, as (keymap index, keycode). The active
 /// profile's are stored on the board right away.
 #[tauri::command]
-pub fn keyboard_set_keys(app: AppHandle, profile: String, keys: Vec<(usize, u16)>) {
-    state::set_keys(&app, &profile, &keys);
+pub fn keyboard_set_keys(app: AppHandle, profile: String, keys: Vec<(usize, u16)>) -> Result<(), String> {
+    state::set_keys(&app, &profile, &keys)
 }
 
 /// NK65: put the keymap and macros from before a firmware change back, or forget them.

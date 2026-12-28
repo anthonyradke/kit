@@ -42,7 +42,7 @@ let eqError = null; // the same for kit's EQ, on the Sound page
 const eqRate = 2 * SAMPLE_RATE;
 let drag = null; // { i, rect } while a graph node is dragged
 let toneSlider = null;
-let graphSize = { w: 0, h: 0 };
+let graphSize = null;
 // The Mic page's test, pushed by mic_test.rs: { mode, position, live, sample, error }.
 let Mt = { mode: "idle", position: 0, live: [], sample: null, error: null };
 let micWanted = "idle"; // what was last asked for; the mic test may not have started yet
@@ -71,10 +71,9 @@ const roundGain = (g) => Math.round(clamp(g, -GAIN_MAX, GAIN_MAX) * 2) / 2;
 const roundQ = (q) => Math.round(clamp(q, Q_MIN, Q_MAX) * 1000) / 1000;
 const roundFreq = (f) => Math.round(clamp(f, F_MIN, F_MAX));
 const hasGain = (b) => b.filter === "peaking" || b.filter === "lowShelf" || b.filter === "highShelf";
-const headsetSaver = makeSaver("headset_save", hcfg, (st) => {
-  H.headset = st.headset;
-  H.audio = st.audio;
-});
+// Only device events update live audio and battery readings. A save reply
+// could already be older than a report delivered while the write ran.
+const headsetSaver = makeSaver("headset_save", hcfg);
 
 // Live EQ in kit's EQ while dragging (saved when the drag ends).
 let previewTimer = null;
@@ -87,7 +86,7 @@ function preview() {
   if (previewTimer) return;
   previewTimer = setTimeout(() => {
     previewTimer = null;
-    invoke("preview_eq", { bands: preset().bands, tone: toneOf(preset()) });
+    invoke("preview_eq", { id: preset().id, bands: preset().bands, tone: toneOf(preset()) });
   }, 40);
 }
 
@@ -163,38 +162,101 @@ function coeffs(b) {
   }
 }
 
-// Response of one band in dB at frequency f.
-function bandDb(c, f) {
+// Every filter sees the same phase at a given frequency.
+function eqPhase(f) {
   const w = (2 * Math.PI * f) / eqRate;
-  const c1 = Math.cos(w), s1 = Math.sin(w), c2 = Math.cos(2 * w), s2 = Math.sin(2 * w);
+  return { c1: Math.cos(w), s1: Math.sin(w), c2: Math.cos(2 * w), s2: Math.sin(2 * w) };
+}
+
+function bandDb(c, { c1, s1, c2, s2 }) {
   const [b0, b1, b2, a0, a1, a2] = c;
   const nr = b0 + b1 * c1 + b2 * c2, ni = -(b1 * s1 + b2 * s2);
   const dr = a0 + a1 * c1 + a2 * c2, di = -(a1 * s1 + a2 * s2);
   return 10 * Math.log10((nr * nr + ni * ni) / (dr * dr + di * di));
 }
 
-// The tone sliders that aren't at 0, as bands.
-function toneBands(p) {
-  const t = toneOf(p);
-  return TONE.filter(([k]) => t[k]).map(([k, , freq, q]) => ({ enabled: true, filter: "peaking", freq, gain: t[k], q }));
-}
-
-// The filters kit's EQ plays: the bands that are on, then the tone sliders.
-// Mirrors `Preset::to_curve`.
-function heardBands(p) {
-  return [...p.bands.filter((b) => b.enabled), ...toneBands(p)];
-}
-
-// The biggest boost of what kit's EQ plays, in dB (0 if it only cuts): what
-// kit's Auto preamp takes off. Mirrors `Preset::to_curve`.
-function maxBoost(p) {
-  const heard = heardBands(p).map(coeffs);
-  let max = 0;
-  for (let k = 0; k <= 400; k++) {
-    const f = 20 * Math.pow(1000, k / 400);
-    max = Math.max(max, heard.reduce((s, c) => s + bandDb(c, f), 0));
+// Hold only the current and comparison curves. Edits mutate bands in place,
+// while hardware reports can replace a whole preset with identical values.
+// Keep one snapshot per band so moving one point reuses the other twelve.
+function makeEqResponse() {
+  const bands = [];
+  let response;
+  function update(i, filter, freq, gain, q) {
+    const old = bands[i];
+    if (!filter) {
+      if (!old) return;
+      bands[i] = null;
+    } else {
+      if (old && old.filter === filter && old.freq === freq && old.gain === gain && old.q === q) return;
+      const b = { filter, freq, gain, q };
+      // A flat peak or shelf contributes exactly zero. Pass filters still act at zero gain.
+      if (gain || !hasGain(b)) b.c = coeffs(b);
+      bands[i] = b;
+    }
+    response = null;
   }
-  return max;
+  return (p) => {
+    const n = p.bands.length;
+    if (bands.length !== n + TONE.length) {
+      bands.length = n + TONE.length;
+      response = null;
+    }
+    for (let i = 0; i < n; i++) {
+      const b = p.bands[i];
+      update(i, b.enabled && b.filter, b.freq, b.gain, b.q);
+    }
+    const tone = toneOf(p);
+    for (let i = 0; i < TONE.length; i++) {
+      const [key, , freq, q] = TONE[i];
+      update(n + i, tone[key] && "peaking", freq, tone[key], q);
+    }
+    return response ||= { bands: bands.slice(), filters: bands.filter((b) => b?.c) };
+  };
+}
+const eqResponse = makeEqResponse();
+const referenceResponse = makeEqResponse();
+
+function responseDb(response, phase) {
+  let db = 0;
+  for (const b of response.filters) db += bandDb(b.c, phase);
+  return db;
+}
+
+// Each grid computes its phases once, on first use. Samples expire with their
+// filter or sum. Re-sum in preset order so repeated edits never accumulate drift.
+function eqSampler(steps, frequency = (i) => F_MIN * Math.pow(F_MAX / F_MIN, i / steps)) {
+  const cache = new WeakMap();
+  let phases;
+  return function samples(curve) {
+    const saved = cache.get(curve);
+    if (saved) return saved;
+    const values = new Float64Array(steps + 1);
+    if (curve.filters) {
+      for (const b of curve.filters) {
+        const band = samples(b);
+        for (let i = 0; i <= steps; i++) values[i] += band[i];
+      }
+    } else if (curve.c) {
+      phases ||= Array.from({ length: steps + 1 }, (_, i) => eqPhase(frequency(i)));
+      for (let i = 0; i <= steps; i++) values[i] = bandDb(curve.c, phases[i]);
+    }
+    cache.set(curve, values);
+    return values;
+  };
+}
+const homeSamples = eqSampler(64);
+const boostSamples = eqSampler(2000);
+
+// Match the engine's 2001-point Auto preamp sweep, independent of graph resolution.
+function maxBoost(p) {
+  const eq = eqResponse(p);
+  if (eq.boost === undefined) {
+    const values = boostSamples(eq);
+    let max = 0;
+    for (let i = 0; i < values.length; i++) max = Math.max(max, values[i]);
+    eq.boost = max;
+  }
+  return eq.boost;
 }
 
 // ---------- sound page ----------
@@ -210,23 +272,28 @@ function presetStrip() {
 }
 
 const GRAPH = { L: 38, R: 14, T: 12, B: 26 };
+const GRAPH_STEPS = 220;
+const LOG_MIN = Math.log10(F_MIN), LOG_SPAN = Math.log10(F_MAX) - LOG_MIN;
+const graphFreq = (i) => Math.pow(10, LOG_MIN + (LOG_SPAN * i) / GRAPH_STEPS);
+const graphSamples = eqSampler(GRAPH_STEPS, graphFreq);
 
-function graphSvg(p) {
-  const { w: W, h: Ht } = graphSize;
-  if (!W || !Ht) return "";
+// Only a resize changes the grid, coordinate mapping and path x positions.
+function graphLayout(W, Ht) {
   const { L, R, T, B } = GRAPH;
-  const lf0 = Math.log10(F_MIN), lf1 = Math.log10(F_MAX);
-  const x = (f) => L + ((Math.log10(f) - lf0) / (lf1 - lf0)) * (W - L - R);
+  const x = (f) => L + ((Math.log10(f) - LOG_MIN) / LOG_SPAN) * (W - L - R);
   const y = (db) => T + ((DB_RANGE - clamp(db, -DB_RANGE, DB_RANGE)) / (2 * DB_RANGE)) * (Ht - T - B);
-  const active = p.bands.map((b, i) => ({ b, i })).filter((e) => e.b.enabled);
-  const heard = heardBands(p).map(coeffs);
-  const N = 220;
-  const freqs = Array.from({ length: N + 1 }, (_, k) => Math.pow(10, lf0 + ((lf1 - lf0) * k) / N));
-  const total = (f) => heard.reduce((s, c) => s + bandDb(c, f), 0);
-  const pts = freqs.map((f) => [x(f), y(total(f))]);
-  const line = pts.map(([px, py], k) => `${k ? "L" : "M"}${px.toFixed(1)},${py.toFixed(1)}`).join("");
-  const zero = y(0);
-  const fill = `${line}L${x(F_MAX).toFixed(1)},${zero}L${x(F_MIN).toFixed(1)},${zero}Z`;
+  const prefix = Array.from({ length: GRAPH_STEPS + 1 }, (_, i) => `${i ? "L" : "M"}${x(graphFreq(i)).toFixed(1)},`);
+  const fillEnd = `L${x(F_MAX).toFixed(1)},${y(0)}L${x(F_MIN).toFixed(1)},${y(0)}Z`;
+  const paths = new WeakMap();
+  function path(curve) {
+    const saved = paths.get(curve);
+    if (saved) return saved;
+    const values = graphSamples(curve);
+    let line = "";
+    for (let i = 0; i < values.length; i++) line += prefix[i] + y(values[i]).toFixed(1);
+    paths.set(curve, line);
+    return line;
+  }
 
   let grid = "";
   for (const f of [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]) {
@@ -238,37 +305,36 @@ function graphSvg(p) {
     grid += `<text class="eq-axis" x="${L - 8}" y="${y(db) + 4}" text-anchor="end">${db > 0 ? "+" : db < 0 ? "−" : ""}${Math.abs(db)}</text>`;
   }
 
-  const sel = p.bands[hv.band];
-  let selCurve = "";
-  const reference = comparison();
-  if (reference) {
-    const filters = heardBands(reference).map(coeffs);
-    const path = freqs.map((f, k) => {
-      const db = filters.reduce((s, c) => s + bandDb(c, f), 0);
-      return `${k ? "L" : "M"}${x(f).toFixed(1)},${y(db).toFixed(1)}`;
-    }).join("");
-    selCurve = `<path class="eq-reference" d="${path}"/>`;
-  } else if (sel.enabled) {
-    const c = coeffs(sel);
-    selCurve = `<path class="eq-band-curve" d="${freqs.map((f, k) => `${k ? "L" : "M"}${x(f).toFixed(1)},${y(bandDb(c, f)).toFixed(1)}`).join("")}"/>`;
-  }
-  const nodes = active
-    .map(({ b, i }) => {
-      const nx = x(b.freq);
-      const ny = hasGain(b) ? y(b.gain) : y(total(b.freq));
-      return `<g class="eq-node ${i === hv.band ? "sel" : ""}" data-node="${i}">
-        <circle class="hit" cx="${nx}" cy="${ny}" r="16"/><circle class="dot" cx="${nx}" cy="${ny}" r="9"/>
-        <text x="${nx}" y="${ny}">${i + 1}</text></g>`;
-    })
-    .join("");
+  return { w: W, h: Ht, x, y, grid, path, fillEnd };
+}
 
-  return `<svg class="eq-svg ${drag ? "dragging" : ""}" viewBox="0 0 ${W} ${Ht}" data-graph="1" role="img" aria-label="EQ curve">
+function nodePosition(b, eq) {
+  const db = hasGain(b) ? b.gain : responseDb(eq, eqPhase(b.freq));
+  return `translate(${graphSize.x(b.freq)} ${graphSize.y(db)})`;
+}
+
+function graphOverlay(eq) {
+  const ref = comparison();
+  if (ref) return `<path class="eq-reference" d="${graphSize.path(referenceResponse(ref))}"/>`;
+  const selected = eq.bands[hv.band];
+  return selected ? `<path class="eq-band-curve" d="${graphSize.path(selected)}"/>` : "";
+}
+
+function graphSvg(p) {
+  if (!graphSize) return "";
+  const { w, h, grid, path, fillEnd } = graphSize;
+  const eq = eqResponse(p);
+  const line = path(eq);
+  const nodes = p.bands.map((b, i) => b.enabled ? `<g class="eq-node ${i === hv.band ? "sel" : ""}" data-node="${i}" transform="${nodePosition(b, eq)}">
+      <circle class="hit" r="16"/><circle class="dot" r="9"/><text>${i + 1}</text></g>` : "").join("");
+
+  return `<svg class="eq-svg ${drag ? "dragging" : ""}" viewBox="0 0 ${w} ${h}" data-graph="1" role="img" aria-label="EQ curve">
     ${grid}
-    <path class="eq-fill" d="${fill}"/>
-    ${selCurve}
+    <path class="eq-fill" d="${line}${fillEnd}"/>
+    ${graphOverlay(eq)}
     <path class="eq-curve" d="${line}"/>
     ${nodes}
-    <g class="eq-probe" visibility="hidden"><line y1="${T}" y2="${Ht - B}"/><circle r="4"/></g>
+    <g class="eq-probe" visibility="hidden"><line y1="${GRAPH.T}" y2="${h - GRAPH.B}"/><circle r="4"/></g>
   </svg>`;
 }
 
@@ -277,45 +343,81 @@ function graphTools(p) {
     `<option value="${esc(other.id)}" ${other.id === hv.compare ? "selected" : ""}>${esc(other.name || "Untitled")}</option>`);
   return `<div class="graph-tools">
     ${eqHistory.buttons(p.id, "eq")}
-    <span id="eq-position">${comparison() ? "Dashed line shows reference" : "Frequency response"}</span>
-    <select aria-label="Compare EQ curves" data-field="compare" title="Overlay another curve without switching presets" ${options.length ? "" : "disabled"}>
+    <span id="eq-position">${graphPosition(p)}</span>
+    <select aria-label="Compare EQ curves" data-field="compare" title="Overlay a reference without switching presets. Δ is the current curve minus the reference." ${options.length ? "" : "disabled"}>
       <option value="" ${comparison() ? "" : "selected"}>Compare with…</option>${options.join("")}
     </select>
   </div>`;
 }
 
+// Probe the exact rounded frequency, including between samples on the graph.
+function eqReading(freq, eq, ref) {
+  const phase = eqPhase(freq);
+  const db = responseDb(eq, phase);
+  let text = `${freq} Hz   ${fmtGain(db)} dB`;
+  if (ref) {
+    const other = responseDb(ref, phase);
+    text += `   /   ${fmtGain(other)} dB   (Δ ${fmtGain(db - other)} dB)`;
+  }
+  return { db, text };
+}
+
+function graphPosition(p) {
+  const ref = comparison();
+  if (drag) return eqReading(p.bands[drag.i].freq, eqResponse(p), ref && referenceResponse(ref)).text;
+  return ref ? "Dashed line shows reference" : "Frequency response";
+}
+
+// The plot stays put until a resize or page render. Avoid forcing a new layout
+// on every pointer event after writing the previous reading.
+let graphProbe = null;
+function updateProbe() {
+  const { freq, eq, ref, rect, circle, label } = graphProbe;
+  const { db, text } = eqReading(freq, eq, ref);
+  const { T, B } = GRAPH;
+  circle.setAttribute("cy", T + (rect.height - T - B) * (1 - clamp(db / DB_RANGE, -1, 1)) / 2);
+  updateEqText(label, text);
+}
+
 function probeCurve(e) {
   const svg = e.target.closest(".eq-svg");
   if (!svg || drag) return;
-  const rect = svg.getBoundingClientRect();
-  const { freq } = graphToValues(e.clientX, e.clientY, rect);
-  const response = (p) => heardBands(p).reduce((s, b) => s + bandDb(coeffs(b), freq), 0);
-  const db = response(preset());
-  const { L, R, T, B } = GRAPH;
+  if (graphProbe?.svg !== svg) {
+    const probe = svg.querySelector(".eq-probe");
+    const ref = comparison();
+    graphProbe = { svg, probe, rect: svg.getBoundingClientRect(), circle: probe.querySelector("circle"),
+      label: $("#eq-position"), eq: eqResponse(preset()), ref: ref && referenceResponse(ref) };
+    probe.setAttribute("visibility", "visible");
+  }
+  const { L, R } = GRAPH;
+  const { rect, probe } = graphProbe;
   const x = clamp(e.clientX - rect.left, L, rect.width - R);
-  const y = T + (rect.height - T - B) * (1 - clamp(db / DB_RANGE, -1, 1)) / 2;
-  const probe = svg.querySelector(".eq-probe");
+  if (x === graphProbe.x) return;
+  graphProbe.x = x;
   probe.setAttribute("transform", `translate(${x} 0)`);
-  probe.setAttribute("visibility", "visible");
-  probe.querySelector("circle").setAttribute("cy", y);
-  const ref = comparison();
-  $("#eq-position").textContent = `${freq} Hz   ${fmtGain(db)} dB${ref ? `   /   ${fmtGain(response(ref))} dB` : ""}`;
+  const { freq } = graphToValues(e.clientX, e.clientY, rect);
+  if (freq === graphProbe.freq) return;
+  graphProbe.freq = freq;
+  updateProbe();
 }
 
 document.addEventListener("pointerout", (e) => {
-  const svg = e.target.closest(".eq-svg");
-  if (!svg || svg.contains(e.relatedTarget) || drag) return;
-  svg.querySelector(".eq-probe").setAttribute("visibility", "hidden");
-  $("#eq-position").textContent = comparison() ? "Dashed line shows reference" : "Frequency response";
+  if (!graphProbe || graphProbe.svg.contains(e.relatedTarget) || drag) return;
+  graphProbe.probe.setAttribute("visibility", "hidden");
+  graphProbe.label.textContent = graphPosition(preset());
+  graphProbe = null;
 });
+
+const bandLabel = (b, i) => `Band ${i + 1}, ${b.freq} Hz, ${b.enabled ? filterInfo(b.filter)[1] : "off"}`;
+const bandDetail = (b) => !b.enabled ? "Off" : hasGain(b) ? fmtGain(b.gain) : `Q ${b.q}`;
 
 function bandPlate(p) {
   const cells = p.bands.map((b, i) => {
     const cls = ["cell", "band", i === hv.band ? "sel" : "", b.enabled ? "" : "off"].join(" ");
-    const detail = !b.enabled ? "Off" : hasGain(b) ? `${fmtGain(b.gain)}<small> dB</small>` : `Q ${b.q}`;
+    const detail = bandDetail(b) + (b.enabled && hasGain(b) ? "<small> dB</small>" : "");
     return {
       span: 1,
-      html: (end) => `<button class="${cls} ${end}" data-act="band" data-i="${i}" aria-pressed="${i === hv.band}" aria-label="Band ${i + 1}, ${b.freq} Hz, ${b.enabled ? filterInfo(b.filter)[1] : "off"}">
+      html: (end) => `<button class="${cls} ${end}" data-act="band" data-i="${i}" aria-pressed="${i === hv.band}" aria-label="${bandLabel(b, i)}">
         <div class="cap">${i + 1} · <span class="btype">${filterInfo(b.filter)[2]}</span></div>
         <div class="val">${fmtFreq(b.freq)}</div><div class="bsub">${detail}</div></button>`,
     };
@@ -385,6 +487,11 @@ function soundPage() {
   </div>`;
 }
 
+function autoPreampLabel(p) {
+  const boost = maxBoost(p);
+  return `Auto ${boost > 0.05 ? `−${boost.toFixed(1)} dB` : "0 dB"}`;
+}
+
 // kit's EQ on the headset's output: installed or not, and its preamp.
 function eqEngineSection(p) {
   const h = hcfg().headset;
@@ -406,10 +513,9 @@ function eqEngineSection(p) {
   }
   if (eqError && !eqInstalling) status += `<div class="state-line bad">${esc(eqError)}</div>`;
   if (a.eqApoInstalled && !eqInstalling) status += eqHealthLine();
-  const boost = maxBoost(p);
   const preamp = a.eqApoInstalled
     ? `<div class="row"><div class="rtitle">Preamp</div>
-        <div class="seg"><button class="${h.preamp === "auto" ? "on" : ""}" data-act="preamp" data-v="auto">Auto ${boost > 0.05 ? `−${boost.toFixed(1)} dB` : "0 dB"}</button><button class="${h.preamp === "off" ? "on" : ""}" data-act="preamp" data-v="off">Off, like Sonar</button></div></div>
+        <div class="seg"><button class="${h.preamp === "auto" ? "on" : ""}" data-act="preamp" data-v="auto">${autoPreampLabel(p)}</button><button class="${h.preamp === "off" ? "on" : ""}" data-act="preamp" data-v="off">Off, like Sonar</button></div></div>
       <p class="hint">${h.preamp === "auto"
         ? "Turned down by the curve's biggest boost, so nothing is ever limited: the cleanest sound. Turn the volume up to make up for it."
         : "As loud as Sonar. Boosts push loud music past full scale, and a limiter holds it just under, as Windows' own limiter did for Sonar: loud, bass-heavy music plays a few dB lower and denser."}</p>`
@@ -422,38 +528,113 @@ function eqEngineSection(p) {
   </section>`;
 }
 
-// The graph is drawn in real pixels, so re-render when its box changes size.
+// The graph is drawn in real pixels. Only replace the SVG when its box changes.
 let resizeObserver = null;
+let graphWrap = null;
+let graphFrame = null;
 function watchGraph() {
+  // A page render already includes the latest edit and clears the probe.
+  if (graphFrame !== null) cancelAnimationFrame(graphFrame);
+  graphFrame = null;
+  graphProbe = null;
   const wrap = $("#eq-wrap");
-  if (!wrap) {
-    resizeObserver?.disconnect();
-    return;
-  }
-  const r = wrap.getBoundingClientRect();
-  if (Math.round(r.width) !== graphSize.w || Math.round(r.height) !== graphSize.h) {
-    graphSize = { w: Math.round(r.width), h: Math.round(r.height) };
-    requestAnimationFrame(render);
-  }
+  if (wrap === graphWrap) return;
+  resizeObserver?.disconnect();
+  graphWrap = wrap;
+  if (!wrap) return;
   if (!resizeObserver) {
-    resizeObserver = new ResizeObserver(() => {
-      const el = $("#eq-wrap");
-      if (!el) return;
-      const rr = el.getBoundingClientRect();
-      if (Math.round(rr.width) !== graphSize.w || Math.round(rr.height) !== graphSize.h) render();
+    resizeObserver = new ResizeObserver(([{ target, contentRect }]) => {
+      if (target !== graphWrap || !target.isConnected) return;
+      const w = Math.round(contentRect.width), h = Math.round(contentRect.height);
+      if (!w || !h || (w === graphSize?.w && h === graphSize.h)) return;
+      graphSize = graphLayout(w, h);
+      graphProbe = null;
+      target.innerHTML = graphSvg(preset());
+      $("#eq-position").textContent = graphPosition(preset());
+      if (drag) drag.rect = target.getBoundingClientRect();
     });
   }
-  resizeObserver.disconnect();
   resizeObserver.observe(wrap);
+}
+
+// Apply edits and schedule audio immediately, but paint only the newest values
+// once per frame. Release, undo and preset changes use the normal page render.
+function queueGraph(immediate = false) {
+  if (!graphWrap?.isConnected) return;
+  if (graphFrame !== null) {
+    if (!immediate) return;
+    cancelAnimationFrame(graphFrame);
+  }
+  $('[data-act="eq-undo"]').disabled = false;
+  $('[data-act="eq-redo"]').disabled = true;
+  if (immediate) paintGraph();
+  else graphFrame = requestAnimationFrame(paintGraph);
+}
+
+// Keep unit suffixes in place and avoid laying out unchanged labels again.
+function updateEqText(el, value) {
+  const text = el.firstChild;
+  if (text.nodeValue !== value) text.nodeValue = value;
+}
+
+function paintGraph() {
+  graphFrame = null;
+  const svg = $(".eq-svg");
+  if (!svg) return;
+  const p = preset(), eq = eqResponse(p);
+  const curve = svg.querySelector(".eq-curve");
+  const line = graphSize.path(eq);
+  if (curve.getAttribute("d") !== line) {
+    curve.setAttribute("d", line);
+    svg.querySelector(".eq-fill").setAttribute("d", line + graphSize.fillEnd);
+  }
+  const selected = svg.querySelector(".eq-band-curve");
+  if (selected && !toneSlider) {
+    const path = graphSize.path(eq.bands[hv.band]);
+    if (selected.getAttribute("d") !== path) selected.setAttribute("d", path);
+  }
+  // Pass nodes sit on the sum, so moving another band can move them too.
+  p.bands.forEach((b, i) => {
+    if (b.enabled && ((!toneSlider && hv.band === i) || !hasGain(b))) {
+      const node = svg.querySelector(`[data-node="${i}"]`);
+      const transform = nodePosition(b, eq);
+      if (node.getAttribute("transform") !== transform) node.setAttribute("transform", transform);
+    }
+  });
+  if (drag) updateEqText($("#eq-position"), graphPosition(p));
+  else if (graphProbe) {
+    graphProbe.eq = eq;
+    updateProbe();
+  }
+  const preamp = $('[data-act="preamp"][data-v="auto"]');
+  if (preamp) updateEqText(preamp, autoPreampLabel(p));
+  if (toneSlider) {
+    const k = toneSlider.dataset.field.slice(5);
+    const v = toneOf(p)[k];
+    toneSlider.style.setProperty("--p", `${((v + TONE_MAX) / (2 * TONE_MAX)) * 100}%`);
+    const label = $(`#v-tone-${k}`);
+    if (v && label.lastElementChild) updateEqText(label, fmtGain(v));
+    else label.innerHTML = fmtTone(v);
+  } else {
+    const b = p.bands[hv.band];
+    const cell = $(".band.sel");
+    const label = bandLabel(b, hv.band);
+    if (cell.getAttribute("aria-label") !== label) cell.setAttribute("aria-label", label);
+    updateEqText(cell.querySelector(".val"), fmtFreq(b.freq));
+    updateEqText(cell.querySelector(".bsub"), bandDetail(b));
+    for (const key of ["freq", "gain", "q"]) {
+      const field = $(`[data-field="band-${key}"]`);
+      if (field !== document.activeElement && field.value !== String(b[key])) field.value = b[key];
+    }
+  }
 }
 
 // Pixel position in the graph -> frequency / gain.
 function graphToValues(clientX, clientY, rect) {
   const { L, R, T, B } = GRAPH;
-  const lf0 = Math.log10(F_MIN), lf1 = Math.log10(F_MAX);
   const fx = clamp((clientX - rect.left - L) / (rect.width - L - R), 0, 1);
   const fy = clamp((clientY - rect.top - T) / (rect.height - T - B), 0, 1);
-  return { freq: roundFreq(Math.pow(10, lf0 + fx * (lf1 - lf0))), gain: roundGain(DB_RANGE - fy * 2 * DB_RANGE) };
+  return { freq: roundFreq(Math.pow(10, LOG_MIN + fx * LOG_SPAN)), gain: roundGain(DB_RANGE - fy * 2 * DB_RANGE) };
 }
 
 // ---------- mic page ----------
@@ -738,7 +919,23 @@ function bandChanged(delay = 250) {
   if (delay) preview();
   else cancelPreview();
   headsetSaver.save(delay);
-  render();
+  if (delay) queueGraph();
+  else render();
+}
+
+// Changing a number moves existing nodes. Only structural edits, such as
+// enabling a band or changing its filter, need the whole page rebuilt.
+function setBandNumber(el, key, round) {
+  const b = band();
+  const value = round(num(el.value, b[key]));
+  if (el.value !== String(value)) el.value = value;
+  if (value === b[key]) return;
+  rememberEq();
+  b[key] = value;
+  cancelPreview();
+  headsetSaver.save(0);
+  if (!graphWrap?.querySelector(".eq-svg") || drag || toneSlider) return render();
+  queueGraph(true);
 }
 
 Object.assign(handlers, {
@@ -863,16 +1060,14 @@ for (const f of ["strength", "micVolume", "sidetone"]) {
 for (const [k] of TONE) {
   inputFields[`tone-${k}`] = (el) => {
     const v = Number(el.value);
-    el.style.setProperty("--p", `${((v + TONE_MAX) / (2 * TONE_MAX)) * 100}%`);
     const p = preset();
     if (toneSlider !== el) {
       rememberEq();
       toneSlider = el;
     }
     p.tone = { ...toneOf(p), [k]: v };
-    $(`#v-tone-${k}`).innerHTML = fmtTone(v);
-    $("#eq-wrap").innerHTML = graphSvg(p);
     preview();
+    queueGraph();
   };
   changeFields[`tone-${k}`] = (el) => {
     toneSlider = null;
@@ -887,28 +1082,25 @@ for (const [k] of TONE) {
 Object.assign(changeFields, {
   compare(el) {
     hv.compare = el.value;
-    render();
+    const svg = $(".eq-svg");
+    if (!svg) return render();
+    // Switching the reference leaves the playing curve and all controls intact.
+    const overlay = graphOverlay(eqResponse(preset()));
+    const old = svg.querySelector(".eq-reference, .eq-band-curve");
+    if (old) old.outerHTML = overlay;
+    else if (overlay) svg.querySelector(".eq-curve").insertAdjacentHTML("beforebegin", overlay);
+    if (graphProbe) graphProbe.probe.setAttribute("visibility", "hidden");
+    graphProbe = null;
+    $("#eq-position").textContent = graphPosition(preset());
   },
   "band-enabled"(el) {
     rememberEq();
     band().enabled = el.checked;
     bandChanged(0);
   },
-  "band-freq"(el) {
-    if (band().freq !== roundFreq(num(el.value, band().freq))) rememberEq();
-    band().freq = roundFreq(num(el.value, band().freq));
-    bandChanged(0);
-  },
-  "band-gain"(el) {
-    if (band().gain !== roundGain(num(el.value, band().gain))) rememberEq();
-    band().gain = roundGain(num(el.value, band().gain));
-    bandChanged(0);
-  },
-  "band-q"(el) {
-    if (band().q !== roundQ(num(el.value, band().q))) rememberEq();
-    band().q = roundQ(num(el.value, band().q));
-    bandChanged(0);
-  },
+  "band-freq": el => setBandNumber(el, "freq", roundFreq),
+  "band-gain": el => setBandNumber(el, "gain", roundGain),
+  "band-q": el => setBandNumber(el, "q", roundQ),
   denoise(el) {
     hcfg().mic.denoise = el.checked;
     headsetSaver.save(0);
@@ -970,7 +1162,7 @@ document.addEventListener("pointermove", (e) => {
   b.freq = v.freq;
   if (hasGain(b)) b.gain = v.gain;
   preview();
-  render();
+  queueGraph();
 });
 
 document.addEventListener("pointerup", endDrag);
@@ -1020,9 +1212,9 @@ function onHeadsetState(payload) {
     if (payload.config.active === hv.compare) hv.compare = hcfg().active;
   }
   if (headsetSaver.unsaved() || drag || toneSlider) {
-    // Keep edits the backend doesn't have yet; take only what the tray changes
-    // (preset, noise suppression), or the pending save would undo it.
-    const config = { ...hcfg(), active: payload.config.active, mic: { ...hcfg().mic, denoise: payload.config.mic.denoise } };
+    // Preset changes must not discard a pending mic edit. Tray mic changes
+    // arrive separately, including while a failed edit is waiting for retry.
+    const config = { ...hcfg(), active: payload.config.active };
     H = { ...payload, config };
   } else {
     H = payload;

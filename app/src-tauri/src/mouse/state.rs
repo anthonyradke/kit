@@ -9,6 +9,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use super::config::{Action, Config};
 use super::{device, exec, hotkeys, input};
+use crate::store::Update;
 use crate::tray;
 
 pub struct Shared {
@@ -71,12 +72,24 @@ pub fn ui_state(app: &AppHandle) -> UiState {
 }
 
 pub fn emit_state(app: &AppHandle) {
-    let _ = app.emit("mouse-state", ui_state(app));
+    if app.get_webview_window("main").is_some() {
+        let _ = app.emit("mouse-state", ui_state(app));
+    }
+}
+
+pub fn selection_changed(app: &AppHandle) {
+    exec::cancel_all(app);
+    apply_active(app);
 }
 
 /// Push the active profile's settings to the mouse and the input hook.
 fn apply_active(app: &AppHandle) {
     let shared = app.state::<Shared>();
+    if !crate::setup::devices(app).mouse {
+        input::set_intercept(false, false);
+        let _ = shared.device_tx.send(device::Cmd::Disable);
+        return;
+    }
     let core = shared.core.lock().unwrap();
     let p = core.config.active_profile();
     let dpi = p.dpi_stages[core.dpi_stage.min(p.dpi_stages.len() - 1)];
@@ -84,25 +97,30 @@ fn apply_active(app: &AppHandle) {
     input::set_intercept(p.back != Action::Default, p.forward != Action::Default);
 }
 
-fn save(shared: &Shared, config: &Config) {
-    if let Err(e) = config.save(&shared.config_path) {
-        log::error!("failed to save mouse.json: {e}");
+pub fn activate(app: &AppHandle, id: &str) {
+    if let Err(err) = select_profile(app, id) {
+        log::warn!("couldn't switch mouse profile: {err}");
     }
+    tray::refresh(app);
 }
 
-pub fn activate(app: &AppHandle, id: &str) {
+/// A loadout refreshes the menu once after all of its devices have switched.
+pub fn select_profile(app: &AppHandle, id: &str) -> Result<(), String> {
     {
         let shared = app.state::<Shared>();
         let mut core = shared.core.lock().unwrap();
-        let Some(index) = core.config.profile(id).map(|p| p.dpi_index) else { return };
-        core.config.active = id.to_string();
+        let index = core.config.profile(id).ok_or("The mouse profile is missing.")?.dpi_index;
+        let previous = std::mem::replace(&mut core.config.active, id.to_string());
+        if let Err(err) = core.config.save(&shared.config_path) {
+            core.config.active = previous;
+            return Err(format!("Mouse settings: {err}"));
+        }
         core.dpi_stage = index;
-        save(&shared, &core.config);
         let _ = shared.exec_tx.send(exec::Msg::CancelAll);
     }
     apply_active(app);
-    tray::refresh(app);
     emit_state(app);
+    Ok(())
 }
 
 pub fn next_profile(app: &AppHandle) {
@@ -144,33 +162,58 @@ pub fn select_stage(app: &AppHandle, profile: &str, stage: usize) -> Result<(), 
 }
 
 /// Replace the whole config (the UI saves this way) and apply what changed.
-pub fn update_config(app: &AppHandle, mut config: Config) -> Result<(), String> {
-    let (menu_changed, macros_changed) = {
+pub fn update_config(app: &AppHandle, config: Config) -> Result<(), String> {
+    commit_config(app, config, Update::Edit)
+}
+
+fn prepare_config(current: &Config, mut config: Config, update: Update) -> Config {
+    match update {
+        // A save sent just before a hotkey or side button switched must not switch back.
+        Update::Edit => config.active.clone_from(&current.active),
+        Update::Add => {
+            let mut merged = current.clone();
+            merged.add_from(config);
+            config = merged;
+        }
+        Update::Replace => {}
+    }
+    config.normalize();
+    config
+}
+
+fn commit_config(app: &AppHandle, config: Config, update: Update) -> Result<(), String> {
+    let (menu_changed, macros_changed, apply, shortcuts) = {
         let shared = app.state::<Shared>();
         let mut core = shared.core.lock().unwrap();
-        // Only `activate` switches profiles. A save sent just before a hotkey
-        // or side button switched must not switch back.
-        config.active = core.config.active.clone();
-        config.normalize();
+        let config = prepare_config(&core.config, config, update);
         config.save(&shared.config_path).map_err(|e| format!("Mouse settings: {e}"))?;
         let menu_changed = tray_entries(&core.config) != tray_entries(&config);
-        let old = core.config.active_profile().clone();
+        let old = core.config.active_profile();
         let new = config.active_profile();
-        if old.id != new.id || old.dpi_stages != new.dpi_stages || old.dpi_index != new.dpi_index {
-            core.dpi_stage = new.dpi_index;
-        }
+        let stages = update == Update::Replace || old.id != new.id || old.dpi_stages != new.dpi_stages || old.dpi_index != new.dpi_index;
+        let apply = stages || old.report_rate != new.report_rate || old.back != new.back || old.forward != new.forward;
+        let shortcuts = menu_changed || core.config.settings.next_profile_hotkey != config.settings.next_profile_hotkey
+            || core.config.profiles.iter().map(|p| &p.hotkey).ne(config.profiles.iter().map(|p| &p.hotkey));
         let macros_changed = core.config.macros != config.macros;
         // A looping macro whose button now does something else couldn't be
         // stopped by that button any more.
-        let bindings = |c: &Config| c.profiles.iter().map(|p| (p.id.clone(), p.back.clone(), p.forward.clone())).collect::<Vec<_>>();
-        if macros_changed || bindings(&core.config) != bindings(&config) {
+        let bindings_changed = core.config.profiles.len() != config.profiles.len()
+            || core.config.profiles.iter().zip(&config.profiles).any(|(a, b)| a.id != b.id || a.back != b.back || a.forward != b.forward);
+        if macros_changed || bindings_changed || update == Update::Replace {
             let _ = shared.exec_tx.send(exec::Msg::CancelAll);
         }
+        if stages {
+            core.dpi_stage = new.dpi_index;
+        }
         core.config = config;
-        (menu_changed, macros_changed)
+        (menu_changed, macros_changed, apply, shortcuts)
     };
-    apply_active(app);
-    hotkeys::register(app);
+    if apply {
+        apply_active(app);
+    }
+    if shortcuts {
+        hotkeys::register(app);
+    }
     if menu_changed {
         tray::refresh(app);
     }
@@ -182,18 +225,8 @@ pub fn update_config(app: &AppHandle, mut config: Config) -> Result<(), String> 
 }
 
 /// Take in a settings file: its config, or what it adds to the one here.
-pub fn import(app: &AppHandle, mut config: Config, replace: bool) -> Result<(), String> {
-    let active = config.active.clone();
-    if !replace {
-        let mut merged = app.state::<Shared>().core.lock().unwrap().config.clone();
-        merged.add_from(config);
-        config = merged;
-    }
-    update_config(app, config)?;
-    // `update_config` leaves the active profile alone.
-    if replace {
-        activate(app, &active);
-    }
+pub fn import(app: &AppHandle, config: Config, replace: bool) -> Result<(), String> {
+    commit_config(app, config, if replace { Update::Replace } else { Update::Add })?;
     emit_state(app);
     Ok(())
 }
@@ -201,4 +234,20 @@ pub fn import(app: &AppHandle, mut config: Config, replace: bool) -> Result<(), 
 /// What the tray menu shows: the active profile and every profile's name.
 fn tray_entries(config: &Config) -> (&str, Vec<(&str, &str)>) {
     (&config.active, config.profiles.iter().map(|p| (p.id.as_str(), p.name.as_str())).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_replacement_import_changes_the_saved_selection() {
+        let mut here = Config::default();
+        here.profiles.push(Default::default());
+        let mut file = here.clone();
+        file.active = file.profiles[1].id.clone();
+        assert_eq!(prepare_config(&here, file.clone(), Update::Edit).active, here.active);
+        assert_eq!(prepare_config(&here, file.clone(), Update::Add).active, here.active);
+        assert_eq!(prepare_config(&here, file.clone(), Update::Replace).active, file.active);
+    }
 }

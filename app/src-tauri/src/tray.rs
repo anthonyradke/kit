@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{badge, headset, keyboard, loadout, mouse, setup, taskbar, update};
 
@@ -26,6 +26,40 @@ const LOADOUT_PREFIX: &str = "loadout:";
 /// The icon has the low-battery mark.
 static MARKED: AtomicBool = AtomicBool::new(false);
 
+// A closed window has no pending edits. Once the editor is listening it must
+// finish any drag, recording or debounced save before the process can exit.
+static EDITOR_READY: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+pub fn editor_ready() {
+    EDITOR_READY.store(true, Ordering::Release);
+}
+
+pub fn editor_closed() {
+    EDITOR_READY.store(false, Ordering::Release);
+}
+
+#[tauri::command]
+pub fn quit(app: AppHandle) {
+    app.exit(0);
+}
+
+fn request_exit(app: &AppHandle, action: &str) {
+    if EDITOR_READY.load(Ordering::Acquire) && app.get_webview_window("main").is_some() {
+        if let Err(e) = app.emit_to("main", "tray-action", action) {
+            log::warn!("could not ask the editor to save: {e}");
+            crate::show_window(app);
+        }
+    } else if action == "quit" {
+        app.exit(0);
+    } else {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = update::install(&app).await;
+        });
+    }
+}
+
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(app.default_window_icon().cloned().expect("app icon"))
@@ -34,13 +68,11 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => crate::show_window(app),
-            "quit" => app.exit(0),
-            "update" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = update::install(&app).await;
-                });
+            "stop-macros" => {
+                mouse::exec::cancel_all(app);
+                let _ = app.emit("stop-macros", ());
             }
+            action @ ("quit" | "update") => request_exit(app, action),
             "denoise" => {
                 let on = app.state::<headset::state::Shared>().core.lock().unwrap().mic.denoise;
                 headset::state::set_denoise(app, !on);
@@ -91,7 +123,12 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             let checked = changes == Ok(loadout::Changes::default());
             let enabled = changes.is_ok() && !checked;
             let id = format!("{LOADOUT_PREFIX}{}", loadout.id);
-            submenu.append(&CheckMenuItem::with_id(app, id, loadout.name.replace('&', "&&"), enabled, checked, None::<&str>)?)?;
+            let mut label = loadout.name.replace('&', "&&");
+            if let Some(shortcut) = &loadout.hotkey {
+                label.push_str("  ·  ");
+                label.push_str(&shortcut.replace('&', "&&"));
+            }
+            submenu.append(&CheckMenuItem::with_id(app, id, label, enabled, checked, None::<&str>)?)?;
         }
         menu.append(&submenu)?;
         menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -100,7 +137,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         menu.append(&MenuItem::with_id(app, header, label, false, None::<&str>)?)?;
         for (id, name) in &choices.items {
             let checked = *id == choices.active;
-            menu.append(&CheckMenuItem::with_id(app, format!("{prefix}{id}"), name, true, checked, None::<&str>)?)?;
+            menu.append(&CheckMenuItem::with_id(app, format!("{prefix}{id}"), name.replace('&', "&&"), true, checked, None::<&str>)?)?;
         }
         Ok(())
     };
@@ -124,6 +161,9 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     }
     if let Some(version) = app.try_state::<update::Shared>().and_then(|_| update::status(app).available) {
         menu.append(&MenuItem::with_id(app, "update", format!("Update to kit {version}"), true, None::<&str>)?)?;
+    }
+    if all || devices.mouse.is_some() || devices.keyboard.is_some() {
+        menu.append(&MenuItem::with_id(app, "stop-macros", "Stop all macros", true, None::<&str>)?)?;
     }
     menu.append(&MenuItem::with_id(app, "open", "Open kit", true, None::<&str>)?)?;
     menu.append(&MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?)?;
@@ -152,10 +192,12 @@ pub fn refresh_status(app: &AppHandle) {
     ) else {
         return;
     };
-    let devices = setup::get(app);
-    let all = !devices.setup_done;
+    let devices = setup::devices(app);
     let mouse = m.status.lock().unwrap().clone();
-    let kb = k.status.lock().unwrap().clone();
+    let (kb_connected, kb_battery, kb_charging) = {
+        let kb = k.status.lock().unwrap();
+        (kb.connected, kb.battery, kb.charging)
+    };
     let headset = h.headset.lock().unwrap().clone();
 
     // A sleeping mouse or keyboard keeps its last reading; only a headset that's off has none.
@@ -166,13 +208,13 @@ pub fn refresh_status(app: &AppHandle) {
             low.push(format!("{name} {b}%"));
         }
     };
-    check(all || devices.mouse.is_some(), "mouse", mouse.battery, mouse.charging);
-    check(devices.keyboard.is_some(), "keyboard", kb.battery, kb.charging);
-    check(all || devices.headset.is_some(), "headset", headset.battery, headset.charging);
+    check(devices.mouse, "mouse", mouse.battery, mouse.charging);
+    check(devices.keyboard.is_some(), "keyboard", kb_battery, kb_charging);
+    check(devices.headset, "headset", headset.battery, headset.charging);
 
     let mut text = if low.is_empty() { String::from("kit") } else { format!("Low battery: {}", low.join(", ")) };
 
-    if all || devices.mouse.is_some() {
+    if devices.mouse {
         let profile = m.core.lock().unwrap().config.active_profile().name.clone();
         text.push_str(&format!("\nMouse · {profile}"));
         if mouse.connected {
@@ -192,19 +234,19 @@ pub fn refresh_status(app: &AppHandle) {
             let config = k.core.lock().unwrap();
             (config.active_key_profile().name.clone(), config.active_preset().name.clone())
         };
-        if devices.keyboard.as_ref().is_some_and(|k| k.model == keyboard::config::Model::Nk65) {
+        if devices.keyboard == Some(keyboard::config::Model::Nk65) {
             text.push_str(&format!("\nKeyboard · {keys} · {light}"));
         } else {
             text.push_str(&format!("\nKeyboard · {light}"));
         }
-        match (kb.connected, kb.battery) {
+        match (kb_connected, kb_battery) {
             (true, Some(b)) => text.push_str(&format!(" · {b}%")),
             (true, None) => {}
             (false, _) => text.push_str(" · not connected"),
         }
     }
 
-    if all || devices.headset.is_some() {
+    if devices.headset {
         let preset = h.core.lock().unwrap().active_preset().name.clone();
         text.push_str(&format!("\nHeadset · {preset}"));
         if headset.connected {
@@ -221,15 +263,15 @@ pub fn refresh_status(app: &AppHandle) {
 
     // The same readings on the taskbar.
     let mut readings = vec![];
-    if all || devices.headset.is_some() {
+    if devices.headset {
         let away = !headset.connected;
         readings.push(taskbar::Reading { kind: taskbar::Kind::Headset, battery: headset.battery, charging: headset.charging, away });
     }
-    if all || devices.mouse.is_some() {
+    if devices.mouse {
         let away = !mouse.connected;
         readings.push(taskbar::Reading { kind: taskbar::Kind::Mouse, battery: mouse.battery, charging: mouse.charging, away });
     }
-    taskbar::update(app, !devices.hide_taskbar_battery, &readings);
+    taskbar::update(app, devices.taskbar, &readings);
 
     let mark = !low.is_empty();
     if MARKED.swap(mark, Ordering::Relaxed) != mark {

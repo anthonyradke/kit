@@ -1,4 +1,4 @@
-//! Global keyboard shortcuts for switching mouse and keyboard profiles.
+//! Global keyboard shortcuts for switching profiles and loadouts.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,10 +6,10 @@ use std::sync::Mutex;
 
 use tauri::plugin::TauriPlugin;
 use tauri::{AppHandle, Manager, Wry};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 use super::state::{self, Shared};
-use crate::keyboard;
+use crate::{keyboard, loadout};
 
 #[derive(Clone, PartialEq)]
 enum Target {
@@ -17,6 +17,7 @@ enum Target {
     Next,
     KeyProfile(String),
     NextKeyProfile,
+    Loadout(String),
 }
 
 static BINDINGS: Mutex<Option<HashMap<u32, Target>>> = Mutex::new(None);
@@ -38,6 +39,11 @@ pub fn plugin() -> TauriPlugin<Wry> {
                 Some(Target::Next) => state::next_profile(app),
                 Some(Target::KeyProfile(id)) => keyboard::state::activate_profile(app, &id),
                 Some(Target::NextKeyProfile) => keyboard::state::next_profile(app),
+                Some(Target::Loadout(id)) => {
+                    if let Err(err) = loadout::activate(app, &id) {
+                        log::warn!("couldn't apply loadout: {err}");
+                    }
+                }
                 None => {}
             }
         })
@@ -68,12 +74,30 @@ pub fn register(app: &AppHandle) {
     }
 }
 
+// Settings files bypass the editor. A global shortcut must never take
+// an ordinary unmodified key away from every other application.
+fn allowed(shortcut: &Shortcut) -> bool {
+    use Code::*;
+    !shortcut.mods.is_empty() || matches!(shortcut.key,
+        F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12 |
+        F13 | F14 | F15 | F16 | F17 | F18 | F19 | F20 | F21 | F22 | F23 | F24)
+}
+
+// Use parsed keys, so aliases in an imported file follow the editor's rules.
+fn reserved(shortcut: &Shortcut) -> bool {
+    use Code::*;
+    let mods = shortcut.mods;
+    (mods.is_empty() && shortcut.key == F11)
+        || (mods == Modifiers::CONTROL && matches!(shortcut.key, KeyK | KeyG | KeyZ | KeyY))
+        || (mods == Modifiers::CONTROL | Modifiers::SHIFT && matches!(shortcut.key, KeyZ | KeyY))
+}
+
 fn register_now(app: &AppHandle) {
     if PAUSED.load(Ordering::SeqCst) {
         return;
     }
     let shared = app.state::<Shared>();
-    let wanted: Vec<(String, Target, String)> = {
+    let wanted: Vec<(String, Target, String)> = if crate::setup::devices(app).mouse {
         let core = shared.core.lock().unwrap();
         let mut v: Vec<_> = core
             .config
@@ -85,12 +109,15 @@ fn register_now(app: &AppHandle) {
             v.push((h, Target::Next, "Next profile".into()));
         }
         v
+    } else {
+        Vec::new()
     };
     let keyboard = keyboard::state::hotkeys(app).into_iter().map(|(h, id, name)| {
         let target = id.map_or(Target::NextKeyProfile, Target::KeyProfile);
         (h, target, name)
     });
-    let wanted: Vec<_> = wanted.into_iter().chain(keyboard).collect();
+    let loadouts = loadout::hotkeys(app).into_iter().map(|(h, id, name)| (h, Target::Loadout(id), name));
+    let wanted: Vec<_> = wanted.into_iter().chain(keyboard).chain(loadouts).collect();
     let mut registered = REGISTERED.lock().unwrap();
     if registered.as_ref() == Some(&wanted) {
         return;
@@ -103,14 +130,22 @@ fn register_now(app: &AppHandle) {
     let mut errors = Vec::new();
     for (text, target, owner) in wanted {
         let shortcut = match text.parse::<Shortcut>() {
-            Ok(s) => s,
+            Ok(s) if reserved(&s) => {
+                errors.push(format!("{owner}: {text} is reserved by the kit window"));
+                continue;
+            }
+            Ok(s) if allowed(&s) => s,
+            Ok(_) => {
+                errors.push(format!("{owner}: add Ctrl, Alt, Shift or Win to {text}"));
+                continue;
+            }
             Err(_) => {
                 errors.push(format!("{owner}: \"{text}\" is not a valid shortcut"));
                 continue;
             }
         };
         if bindings.contains_key(&shortcut.id()) {
-            errors.push(format!("{owner}: {text} is already used by another profile"));
+            errors.push(format!("{owner}: {text} is already used in kit"));
             continue;
         }
         match gs.register(shortcut) {
@@ -126,5 +161,19 @@ fn register_now(app: &AppHandle) {
     // A keyboard save doesn't answer with the mouse state that carries these.
     if changed {
         state::emit_state(app);
+    }
+}
+
+#[test]
+fn imported_shortcuts_follow_the_same_rules_as_the_editor() {
+    for key in ["KeyA", "Space", "Digit1", "Enter"] {
+        assert!(!allowed(&key.parse().unwrap()), "{key}");
+    }
+    for key in ["F11", "Ctrl+KeyG", "Control+K", "Ctrl+KeyZ", "Ctrl+Shift+KeyZ", "Ctrl+KeyY"] {
+        assert!(reserved(&key.parse().unwrap()), "{key}");
+    }
+    for key in ["F8", "F24", "Ctrl+KeyA", "Shift+Space", "Ctrl+Alt+KeyG"] {
+        let chord = key.parse().unwrap();
+        assert!(allowed(&chord) && !reserved(&chord), "{key}");
     }
 }

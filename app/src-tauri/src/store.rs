@@ -18,6 +18,24 @@ use serde::Serialize;
 static PROBLEMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PROTECTED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
+/// Editor saves preserve tray selections. A replacement import brings its
+/// own selection, and an additive import keeps the current configuration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Update {
+    Edit,
+    Add,
+    Replace,
+}
+
+/// Called under the device's settings lock before app.json can refer to a
+/// generated profile id. An untouched device might not yet have a file.
+pub fn save_if_missing(path: &Path, config: &impl Serialize) -> std::io::Result<()> {
+    if !path.try_exists()? {
+        save(path, config)?;
+    }
+    Ok(())
+}
+
 /// What went wrong reading settings this session, oldest first.
 pub fn problems() -> Vec<String> {
     PROBLEMS.lock().unwrap().clone()
@@ -40,16 +58,35 @@ fn read_text(path: &Path) -> std::io::Result<String> {
         let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         return String::from_utf16(&units).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e));
     }
-    let text = String::from_utf8(bytes).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
-    Ok(text.trim_start_matches('\u{feff}').to_owned())
+    let mut text = String::from_utf8(bytes).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+    if text.starts_with('\u{feff}') {
+        let skip = text.len() - text.trim_start_matches('\u{feff}').len();
+        text.drain(..skip);
+    }
+    Ok(text)
 }
 
 /// Copy an unusable file next to itself under a name that doesn't replace an
 /// earlier copy. The copy's name, if it worked.
 fn set_aside(path: &Path) -> Option<String> {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let copy = path.with_extension(format!("json.{secs}.bak"));
-    std::fs::copy(path, &copy).ok().map(|_| file_name(&copy))
+    let mut source = std::fs::File::open(path).ok()?;
+    for i in 0.. {
+        let ext = if i == 0 { format!("json.{secs}.bak") } else { format!("json.{secs}.{i}.bak") };
+        let copy = path.with_extension(ext);
+        let mut dest = match std::fs::File::create_new(&copy) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        if std::io::copy(&mut source, &mut dest).and_then(|_| dest.sync_all()).is_ok() {
+            return Some(file_name(&copy));
+        }
+        drop(dest);
+        let _ = std::fs::remove_file(copy);
+        return None;
+    }
+    None
 }
 
 /// The settings in `path`, or `T::default()` when there are none yet or they
@@ -141,6 +178,8 @@ mod tests {
         bytes.extend("{\"x\":1}".encode_utf16().flat_map(u16::to_le_bytes));
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(read_text(&path).unwrap(), "{\"x\":1}");
+        std::fs::write(&path, "\u{feff}{\"x\":2}").unwrap();
+        assert_eq!(read_text(&path).unwrap(), "{\"x\":2}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -152,8 +191,13 @@ mod tests {
         std::fs::write(&path, "{ not json").unwrap();
         let value: Vec<u32> = load(&path);
         assert!(value.is_empty());
-        let kept = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".bak")).count();
-        assert_eq!(kept, 1);
+        std::fs::write(&path, "still broken").unwrap();
+        assert!(load::<Vec<u32>>(&path).is_empty());
+        let mut kept: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
+        kept.sort();
+        assert_eq!(kept, ["still broken", "{ not json"]);
         save(&path, &vec![1u32]).unwrap();
         assert_eq!(load::<Vec<u32>>(&path), vec![1]);
         let _ = std::fs::remove_dir_all(dir);

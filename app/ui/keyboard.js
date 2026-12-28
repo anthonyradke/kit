@@ -17,7 +17,7 @@ const F13 = 0x68;
 
 // Status (keymap, battery) arrives as "keyboard" events from the worker; a save
 // reply may predate a key write still in its queue, so it isn't taken from here.
-const keyboardSaver = makeSaver("keyboard_save", kcfg, () => {});
+const keyboardSaver = makeSaver("keyboard_save", kcfg);
 const lightingHistory = editHistory();
 let lightSlider = null;
 
@@ -92,7 +92,7 @@ const PLAIN = { " ": 0x2c, "\n": 0x28, "\t": 0x2b, "-": 0x2d, "=": 0x2e, "[": 0x
 // ---------- QMK keycodes beyond the basics ----------
 // VIA protocol 12 (QMK 0.19+) renumbered layers, macros and lighting keys.
 
-const v12 = () => (kst().protocol || 0) >= 12;
+const v12 = () => (kst().protocol || kcfg().keymapProtocol || 0) >= 12;
 // [name, key sub-label, v12 base, older base]
 const LAYER_FNS = [
   ["MO", "hold", 0x5220, 0x5100],
@@ -253,7 +253,13 @@ const switchName = (v) => (v === NEXT_PROFILE ? "Next profile" : kcfg().profiles
 const layerName = (l) => (l === 0 ? "Base" : l === 1 ? "Fn" : `Layer ${l}`);
 // Base and Fn always; a higher layer only if something is on it.
 const shownLayers = () => Array.from({ length: kst().layers }, (_, l) => l).filter((l) => l < 2 || LAYOUT.nk65.keys.some((k) => keycodeAt(l, k.r, k.c) !== 1));
-const codeInUse = (code) => kcfg().profiles.some((p) => p.keymap.includes(code));
+// F13–F24 can also be the tap action of a QMK key with a modifier or layer.
+function kitUsage(code, modTap = v12() ? 0x2000 : 0x6000) {
+  return code < 0x2000 || (code >= modTap && code < modTap + 0x2000) || (code >= 0x4000 && code < 0x5000)
+    ? code & 255 : code;
+}
+const codeInUse = (code) => kcfg().profiles.some((p) => code >= F13 && code < F13 + KIT_KEYS
+  ? p.keymap.some((k) => kitUsage(k) === code) : p.keymap.includes(code));
 
 // ---------- the keyboard drawing ----------
 // Keys are ruled cells like the rating plates; an LED color shows as a tint
@@ -280,6 +286,11 @@ function keyStatus() {
 function keyStatusCell(key) {
   const s = keyStatus();
   return cell(key, "Status", statusMark(s), { cls: "text" });
+}
+
+function keyboardWarnings(s) {
+  if (!s.connected) return "";
+  return [s.error, s.macroError].filter(Boolean).map(message => `<p class="hint warn">${esc(message)}</p>`).join("");
 }
 
 function lightingCell(key, span = 2) {
@@ -312,10 +323,13 @@ function keysWithCode(code) {
   const out = [];
   if (!s.keymap.length) return out;
   const many = kcfg().profiles.length > 1;
+  const tap = code >= F13 && code < F13 + KIT_KEYS;
+  const modTap = v12() ? 0x2000 : 0x6000;
   for (const p of kcfg().profiles) {
     for (let l = 0; l < s.layers; l++) {
       for (const k of LAYOUT.nk65.keys) {
-        if (keycodeAt(l, k.r, k.c, p) === code) out.push(`${USAGE[keycodeAt(0, k.r, k.c, p)] || k.id}${l ? ` (${layerName(l)})` : ""}${many ? ` · ${p.name}` : ""}`);
+        const assigned = keycodeAt(l, k.r, k.c, p);
+        if ((tap ? kitUsage(assigned, modTap) : assigned) === code) out.push(`${USAGE[keycodeAt(0, k.r, k.c, p)] || k.id}${l ? ` (${layerName(l)})` : ""}${many ? ` · ${p.name}` : ""}`);
       }
     }
   }
@@ -328,12 +342,19 @@ function keysPage() {
   return isNk() ? nkKeysPage() : tklKeysPage();
 }
 
+function canRemap() {
+  const s = kst();
+  return isNk() && s.connected && !s.flashing && s.restore == null && s.keymap.length > 0
+    && s.rows * s.cols * s.layers === s.keymap.length && keyProfile().keymap.length === s.keymap.length;
+}
+
 function keyProfileStrip() {
+  const selected = keyProfile().id, active = activeKeyProfile().id;
   const tabs = kcfg().profiles.map((p) => {
     const cls = ["stab"];
-    if (p.id === keyProfile().id) cls.push("sel");
-    if (p.id === activeKeyProfile().id) cls.push(kst().connected ? "live" : "stored");
-    const title = p.id === activeKeyProfile().id ? ' title="Active profile"' : "";
+    if (p.id === selected) cls.push("sel");
+    if (p.id === active) cls.push(kst().connected ? "live" : "stored");
+    const title = p.id === active ? ' title="Active profile"' : "";
     return `<button class="${cls.join(" ")}" data-act="kprofile-open" data-id="${esc(p.id)}"${title}><span class="pdot"></span>${esc(p.name || "Untitled")}</button>`;
   });
   return `<nav class="strip" aria-label="Keyboard profiles">${tabs.join("")}<button class="tbtn" data-act="kprofile-new">${icons.plus}New profile</button></nav>`;
@@ -343,7 +364,14 @@ function nkKeysPage() {
   const s = kst();
   const p = keyProfile();
   const sel = LAYOUT.nk65.keys.find((k) => k.id === kv.key);
-  const ready = s.connected && s.keymap.length && p.keymap.length;
+  if (s.restore != null || s.flashing) {
+    return `<div class="page fpage" data-key="kb-restore"><div class="fpage-inner">
+      <h1 class="h1">Keys</h1>
+      ${keyboardWarnings(s)}
+      ${s.restore != null ? restoreSection(s) : firmwareSection(s)}
+    </div></div>`;
+  }
+  const ready = canRemap();
   const isActive = p.id === activeKeyProfile().id;
   const layers = ready ? shownLayers() : [];
   if (ready && !layers.includes(kv.layer)) kv.layer = 0;
@@ -364,7 +392,7 @@ function nkKeysPage() {
     <div class="work">
       <section class="canvas">
         <div class="canvas-head">
-          <input class="pname" value="${esc(p.name)}" data-field="kprofile-name" spellcheck="false" aria-label="Profile name" />
+          <input class="pname" data-key="${esc(p.id)}" value="${esc(p.name)}" data-field="kprofile-name" spellcheck="false" aria-label="Profile name" />
           <div class="pactions">
             ${isActive ? (s.connected ? `<span class="live-mark">Active on keyboard</span>` : `<span class="off-mark" title="Written when the keyboard connects">Active profile</span>`) : `<button class="btn" data-act="kprofile-activate">Activate</button>`}
             <button class="tbtn" data-act="kprofile-duplicate">${icons.copy}Duplicate</button>
@@ -555,7 +583,7 @@ function fxCatalog() {
   const qmk = RGBM_FX.map((f) => ({ ...f, key: `q${f.id}`, hidden: f.hidden || (f.qmkGradient && kitGradient) }));
   return [...fw, ...qmk, ...app(first != null)];
 }
-const fxOf = (p) => fxCard(fxCatalog(), p.effect) || fxCatalog().find((f) => !f.hidden && f.id !== 0);
+const fxOf = (p, all = fxCatalog()) => fxCard(all, p.effect) || all.find((f) => !f.hidden && f.id !== 0);
 // The NK65 preview runs the effect itself (lighting.js); the others use CSS stand-ins.
 const simulated = (p) => isNk() && (kst().lighting === "rgbMatrix" || p.effect >= 200);
 const LEGACY_PREVIEW = {
@@ -571,7 +599,10 @@ const boardColor = (c) => (isNk() ? fullValue(c) : c);
 
 const hexToRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
 const rgbHex = (rgb) => "#" + rgb.map((v) => Math.round(clamp(v, 0, 255)).toString(16).padStart(2, "0")).join("");
-const mix = (a, b, t) => rgbHex(hexToRgb(a).map((v, i) => v + (hexToRgb(b)[i] - v) * t));
+function mix(a, b, t) {
+  const end = hexToRgb(b);
+  return rgbHex(hexToRgb(a).map((v, i) => v + (end[i] - v) * t));
+}
 const hue = (deg) => {
   const f = (n) => {
     const k = (n + deg / 30) % 12;
@@ -582,62 +613,150 @@ const hue = (deg) => {
 // A fixed pseudo-random value per key, so drops and jellybeans don't reshuffle on every render.
 const keyNoise = (k) => (Math.sin((k.x + 1) * 12.9898 + (k.y + 1) * 78.233) * 43758.5453) % 1;
 
-// What color the stand-in preview shows on key `k` (null = dark): the NK65's stock firmware and the PRO X TKL.
-function ledColor(k, p) {
+function legacyBrightness(c, brightness) {
+  const full = boardColor(c);
+  return brightness === 100 ? full : mix("#000000", full, brightness / 100);
+}
+
+// The NK65's stock firmware and the PRO X TKL. Convert each distinct
+// color once per board, even when it covers every key.
+function legacyColors(p) {
   const kind = legacyKind(p);
   const L = layout();
-  let c;
+  const profile = kind === "alphas" ? activeKeyProfile() : null;
+  const palette = new Map();
+  return L.keys.map((k) => {
+    const c = legacyColor(k, p, kind, L, profile);
+    if (!c) return null;
+    if (!palette.has(c)) palette.set(c, legacyBrightness(c, p.brightness));
+    return palette.get(c);
+  });
+}
+
+function legacyColor(k, p, kind, L, profile) {
   switch (kind) {
     case "off": return null;
     case "alphas": {
-      const code = isNk() ? keycodeAt(0, k.r, k.c) : k.usage;
+      const code = keycodeAt(0, k.r, k.c, profile);
       const alpha = code >= 0x04 && code <= 0x38 && code !== 0x28 && code !== 0x29 && code !== 0x2a && code !== 0x2b;
-      c = alpha ? p.color1 : p.color2;
-      break;
+      return alpha ? p.color1 : p.color2;
     }
-    case "gradient": c = mix(p.color1, p.color2, k.y / (L.h - 1)); break;
-    case "drops": c = Math.abs(keyNoise(k)) > 0.5 ? p.color1 : p.color2; break;
-    case "jelly": c = hue(Math.abs(keyNoise(k)) * 360); break;
-    case "wave-x": c = hue((k.x / L.w) * 360); break;
-    case "wave-y": c = hue((k.y / L.h) * 360); break;
-    case "radial": c = hue(((Math.atan2(k.y - L.h / 2, k.x - L.w / 2) / Math.PI) * 180 + 360) % 360); break;
-    case "cycle": c = hue(0); break;
-    case "dim": c = mix("#000000", p.color1, 0.25); break;
-    default: {
-      const z = !isNk() && k.usage != null ? p.keys[zoneOf(k.usage)] : null;
-      c = z || p.color1;
-    }
+    case "gradient": return mix(p.color1, p.color2, k.y / (L.h - 1));
+    case "drops": return Math.abs(keyNoise(k)) > 0.5 ? p.color1 : p.color2;
+    case "jelly": return hue(Math.abs(keyNoise(k)) * 360);
+    case "wave-x": return hue((k.x / L.w) * 360);
+    case "wave-y": return hue((k.y / L.h) * 360);
+    case "radial": return hue(((Math.atan2(k.y - L.h / 2, k.x - L.w / 2) / Math.PI) * 180 + 360) % 360);
+    case "cycle": return hue(0);
+    case "dim": return mix("#000000", p.color1, 0.25);
+    case "solid": return p.effect === 1 && k.usage != null ? p.keys[zoneOf(k.usage)] || p.color1 : p.color1;
+    default: return p.color1;
   }
-  return mix("#000000", boardColor(c), p.brightness / 100);
 }
 
-// The simulated board on the Lighting page: one frame every ~33 ms while it's on screen.
-const sim = new LightSim();
-let simLeds = null;
-let simAt = 0;
-let simFrame = 0;
+// The preview is local to this window. The keyboard keeps playing while
+// the drawing is paused, in the background or under reduced motion.
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
-function watchLighting() {
-  if (!simFrame && $(".board.fx-sim")) simFrame = requestAnimationFrame(simStep);
+const cssEffects = new Set(["cycle", "wave-x", "wave-y", "radial", "breathe"]);
+const previewLeds = LAYOUT.nk65.keys.map((k) => LED_BY_ID.get(k.id).i);
+let previewPaused = false;
+let previewFocused = document.hasFocus();
+let sim = new LightSim();
+let simSource, simInputs, simColors, simTyping;
+let simAt = 0, simTimer = 0, simFrame = 0, inputFrame = 0;
+
+// Produce the first frame synchronously, then keep it across unrelated
+// renders. Whole-board effects share one inherited --led for all 68 keys.
+function previewColors(p, dt = 0) {
+  const first = kitFirst();
+  const fw = kst().kitFirmware || 0;
+  const source = [p.id, p.effect, first, fw, p.effect === 202 ? p.color1 : ""].join("|");
+  const inputs = [source, p.brightness, p.speed, p.color1, p.color2, p.background].join("|");
+  if (!dt && simInputs === inputs && !sim.presses) return simColors;
+  if (simSource !== source) {
+    sim = new LightSim();
+    simSource = source;
+    simTyping = typingEffect(p.effect, first);
+  }
+  simInputs = inputs;
+  const leds = sim.step(dt, p, first, fw, simTyping && dt > 0);
+  simColors = sim.wholeBoard ? [ledHex(leds[0])] : previewLeds.map((i) => ledHex(leds[i]));
+  return simColors;
 }
+
+function stopLighting() {
+  if (simTimer) clearInterval(simTimer);
+  if (simFrame) cancelAnimationFrame(simFrame);
+  simTimer = simFrame = 0;
+}
+
+function watchLighting() {
+  const surface = $(".led-preview.moving");
+  if (!surface) return stopLighting();
+  const play = !previewPaused && previewFocused && !document.hidden && !reducedMotion.matches && lightPreset().brightness > 0;
+  if (surface.classList.contains("css-fx")) {
+    surface.style.setProperty("--fx-play", play ? "running" : "paused");
+    return stopLighting();
+  }
+  if (!play) return stopLighting();
+  if (simTimer) return;
+  simAt = performance.now();
+  // Wake at the simulation rate, even on high-refresh displays. Coalesce
+  // a slow frame and paint in sync with the next screen refresh.
+  simTimer = setInterval(() => {
+    if (!simFrame) simFrame = requestAnimationFrame(simStep);
+  }, 1000 / 30);
+}
+
 function simStep(now) {
   simFrame = 0;
-  const board = document.querySelector(".board.fx-sim");
-  if (!board) {
-    simAt = 0;
+  const dt = clamp(now - simAt, 0, 100);
+  simAt = now;
+  paintPreview(dt);
+}
+
+function paintPreview(dt = 0) {
+  const surface = $(".led-preview");
+  if (!surface) return stopLighting();
+  const p = lightPreset();
+  const isSim = surface.classList.contains("simulated");
+  const old = isSim ? simColors : null;
+  const colors = isSim ? previewColors(p, dt) : legacyColors(p);
+  if (colors.length === 1) {
+    if (colors[0] !== old?.[0]) surface.style.setProperty("--led", colors[0]);
     return;
   }
-  if (!reducedMotion.matches) simFrame = requestAnimationFrame(simStep);
-  if (simFrame && simAt && now - simAt < 33) return;
-  const dt = simAt && !reducedMotion.matches ? Math.min(100, now - simAt) : 0;
-  simAt = now;
-  simLeds = sim.step(dt, lightPreset(), kitFirst(), kst().kitFirmware || 0, !reducedMotion.matches);
-  for (const el of board.children) {
-    const l = LED_BY_ID.get(el.dataset.k);
-    if (l) el.style.setProperty("--led", ledHex(simLeds[l.i]));
+  const keys = surface.querySelector(".board").children;
+  for (let i = 0; i < colors.length; i++) {
+    if (colors[i] !== old?.[i]) keys[i].style.setProperty("--led", colors[i]);
   }
 }
-reducedMotion.addEventListener("change", watchLighting);
+
+// Sliders also update still and paused previews without rebuilding the page.
+function previewInput(field) {
+  if (view.page !== "keyboard" || view.keyboard !== "lighting") return;
+  if (field === "speed" && !simulated(lightPreset())) {
+    $(".led-preview")?.style.setProperty("--fx-speed", previewSpeed(lightPreset()));
+  }
+  if (inputFrame) return;
+  inputFrame = requestAnimationFrame(() => {
+    inputFrame = 0;
+    // One hardware preview per painted frame. A release or tray switch
+    // already sent the saved preset and must not be followed by a preview.
+    if (!lightSlider) return;
+    invoke("preview_lighting", { preset: lightPreset() }).catch(err => toast(String(err)));
+    paintPreview();
+    watchLighting();
+  });
+}
+
+const previewSpeed = (p) => `${(20 - p.speed * 0.17).toFixed(1)}s`;
+document.addEventListener("visibilitychange", watchLighting);
+window.addEventListener("blur", () => { previewFocused = false; watchLighting(); });
+window.addEventListener("focus", () => { previewFocused = true; watchLighting(); });
+reducedMotion.addEventListener("change", () => {
+  if ($(".led-preview")) render();
+});
 
 function lightStrip() {
   const tabs = kcfg()
@@ -651,24 +770,32 @@ function lightStrip() {
 
 function lightingPage() {
   const p = lightPreset();
-  const fx = fxOf(p);
+  const all = fxCatalog();
+  const fx = fxOf(p, all);
   const simOn = simulated(p);
   const kind = simOn ? "sim" : legacyKind(p);
   const deleting = confirmDelete === p.id;
   const painting = !isNk() && p.effect === 1;
-  const speedMs = 20 - p.speed * 0.17; // stand-in preview seconds per cycle
+  const moving = simOn ? fx.group !== "still" && !!simDraw(p.effect, kitFirst()) : cssEffects.has(kind);
+  const toggle = moving && !reducedMotion.matches
+    ? `<button class="tbtn" data-act="light-pause" title="Only the preview pauses. The keyboard keeps playing.">${previewPaused ? icons.play + "Resume preview" : '<svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>Pause preview'}</button>`
+    : "<span>Lighting preview</span>";
+  const profile = isNk() ? activeKeyProfile() : null;
+  const colors = simOn ? previewColors(p) : legacyColors(p);
+  const whole = colors.length === 1;
+  const hint = painting ? "Paint keys with the brush on the right. Unpainted keys use the static color."
+    : simOn && simTyping ? (previewPaused || reducedMotion.matches ? "Click a key to preview a press." : "The preview simulates typing. Click a key to try a press.")
+    : simOn ? "The preview runs the same effect as the keyboard." : "The drawing is a preview of the effect. The keyboard shows the real thing.";
+  let index = 0;
   const board = boardHtml((k, box) => {
-    const label = isNk() ? kcInfo(keycodeAt(0, k.r, k.c)).text : k.usage == null ? "Fn" : USAGE[k.usage];
+    const label = isNk() ? kcInfo(keycodeAt(0, k.r, k.c, profile)).text : k.usage == null ? "Fn" : USAGE[k.usage];
+    const c = whole ? colors[0] : colors[index++];
     if (simOn) {
-      // Keep the last frame's color across re-renders; the loop above updates it.
-      const l = LED_BY_ID.get(k.id);
-      const c = l && simLeds ? ledHex(simLeds[l.i]) : "#000000";
-      return `<button class="kkey lit" style="${box};--led:${c}" data-act="light-hit" data-k="${k.id}" tabindex="-1"><span class="kl">${esc(label)}</span></button>`;
+      return `<button class="kkey lit" style="${box}${whole ? "" : `;--led:${c}`}${simTyping ? "" : ";cursor:default"}" ${simTyping ? 'data-act="light-hit"' : ""} data-k="${k.id}" tabindex="-1"><span class="kl">${esc(label)}</span></button>`;
     }
-    const c = ledColor(k, p);
     const painted = painting && k.usage != null && p.keys[zoneOf(k.usage)];
-    return `<button class="kkey ${c ? "lit" : ""} ${painted ? "painted" : ""}" style="${box};${c ? `--led:${c}` : ""}" data-act="paint-key" data-k="${k.id}" ${painting && k.usage != null ? "" : "tabindex=-1"}><span class="kl">${esc(label)}</span></button>`;
-  }, `leds fx-${kind} ${painting ? "paintable" : ""}`, painting ? "Paint keys with the brush on the right; unpainted keys use the static color." : simOn ? "The preview runs the same effect as the keyboard, with made-up typing. Click keys to press them." : "The drawing is a preview of the effect; the keyboard shows the real thing.");
+    return `<button class="kkey ${c ? "lit" : ""} ${painted ? "painted" : ""}" style="${box};${c ? `--led:${c}` : ""}${moving ? ";animation-play-state:var(--fx-play)" : ""}" data-act="paint-key" data-k="${k.id}" ${painting && k.usage != null ? "" : "tabindex=-1"}><span class="kl">${esc(label)}</span></button>`;
+  }, `leds fx-${kind} ${painting ? "paintable" : ""}`, hint);
 
   return `<div class="page devpage" data-key="kb-light">
     ${lightStrip()}
@@ -688,11 +815,11 @@ function lightingPage() {
           cell("bright", "Brightness", `${p.brightness}<small>%</small>`),
           isNk() ? cell("store", "Stored", kst().connected ? "On keyboard" : "In kit", { cls: "text" }) : cell("lights", "Lights", kst().lightsAsleep ? "Off · idle" : kst().connected ? "On" : "—", { cls: `text ${kst().connected && !kst().lightsAsleep ? "" : "dim"}` }),
         ])}
-        <div class="preview-tools">${lightingHistory.buttons(p.id, "light")}<span>Lighting preview</span></div>
-        <div style="--fx-speed:${speedMs.toFixed(1)}s;display:contents">${board}</div>
+        <div class="preview-tools">${lightingHistory.buttons(p.id, "light")}${toggle}</div>
+        <div class="led-preview ${simOn ? "simulated" : "css-fx"} ${moving ? "moving" : ""}" style="display:contents;--fx-speed:${previewSpeed(p)}${whole ? `;--led:${colors[0]}` : ""}">${board}</div>
       </section>
       <aside class="panel" data-key="lighting-${esc(p.id)}">
-        ${fxPicker(p, fx)}
+        ${fxPicker(p, fx, all)}
         ${fxSettings(p, fx)}
         ${painting ? paintSection(p) : ""}
         ${isNk() && kst().lighting === "wilba" ? indicatorSection(p) : ""}
@@ -703,13 +830,20 @@ function lightingPage() {
 
 function lightingThumbnail(p, id = p.effect) {
   if (isNk() && (kst().lighting === "rgbMatrix" || id >= 200)) return fxThumb(id, p, kitFirst(), kst().kitFirmware || 0);
-  const key = ["lg", isNk(), id, p.color1, p.color2, JSON.stringify(p.keys)].join("|");
-  return drawThumb(key, layout(), (k) => ledColor(k, { ...p, effect: id, brightness: 100 }));
+  // Alphas / mods follows the active Base layer. Only Static uses TKL paint.
+  let keys = "";
+  if (isNk() && id === 2) {
+    const profile = activeKeyProfile();
+    keys = LAYOUT.nk65.keys.map((k) => keycodeAt(0, k.r, k.c, profile)).join(",");
+  } else if (!isNk() && id === 1) {
+    keys = JSON.stringify(p.keys);
+  }
+  const key = ["lg", isNk(), id, p.color1, p.color2, keys].join("|");
+  return drawThumb(key, layout(), () => legacyColors({ ...p, effect: id, brightness: 100 }));
 }
 
 // Effects as picture cards, one group at a time, with starred ones first.
-function fxPicker(p, fx) {
-  const all = fxCatalog();
+function fxPicker(p, fx, all) {
   // Hidden effects only show while a preset uses them.
   const shown = all.filter((f) => !f.hidden || f.id === fx.id);
   const favs = kcfg().favorites || [];
@@ -819,10 +953,14 @@ function fxSettings(p, fx) {
     </section>`}`;
 }
 
-function paintSection(p) {
+function paintHeading(p) {
   const n = Object.keys(p.keys).length;
+  return `<span class="sec-title">Paint keys<small>${n ? `${n} painted` : "none yet"}</small></span>${n ? `<button class="tbtn" data-act="paint-clear">Clear</button>` : ""}`;
+}
+
+function paintSection(p) {
   return `<section class="sec">
-    <div class="sec-head"><span class="sec-title">Paint keys<small>${n ? `${n} painted` : "none yet"}</small></span>${n ? `<button class="tbtn" data-act="paint-clear">Clear</button>` : ""}</div>
+    <div class="sec-head paint-heading">${paintHeading(p)}</div>
     <div class="seg" style="margin-bottom:10px"><button class="${kv.erase ? "" : "on"}" data-act="paint-mode" data-v="brush">${icons.brush} Brush</button><button class="${kv.erase ? "on" : ""}" data-act="paint-mode" data-v="erase">${icons.eraser} Eraser</button></div>
     <div class="swatches">${SWATCHES.map((c) => `<button class="sw ${kv.brush === c ? "on" : ""}" style="--c:${c}" data-act="brush" data-c="${c}" aria-label="Brush ${c}"></button>`).join("")}<label class="sw custom ${SWATCHES.includes(kv.brush) ? "" : "on"}" style="--c:${kv.brush}"><input type="color" value="${kv.brush}" data-field="brush" aria-label="Custom brush color" /></label></div>
     <p class="hint">Click or drag across keys. Painted keys show over the static color.</p>
@@ -845,12 +983,12 @@ function indicatorSection(p) {
 function restoreSection(s) {
   if (s.restore == null || !s.connected) return "";
   return `<h2 class="h2">Put your keys back</h2>
-    <p class="hint">The keyboard is on different firmware now and came back with the default keymap. kit kept a copy of your active profile and onboard macros from before (VIA v${s.restore}), translated for this firmware. Your other profiles are safe in kit either way.</p>
-    <div class="btn-row"><button class="btn" data-act="nk-restore">Restore my keymap and macros</button><button class="btn quiet" data-act="nk-restore-skip">Keep the defaults</button></div>`;
+    <p class="hint">kit saved your keymap and onboard macros before flashing (VIA v${s.restore}). Restore them or keep the keys now on your keyboard. Your other profiles stay in kit either way.</p>
+    <div class="btn-row"><button class="btn" data-act="nk-restore">Restore my keymap and macros</button><button class="btn quiet" data-act="nk-restore-skip">Keep current keys</button></div>`;
 }
 
 function firmwareSection(s) {
-  const flashBtn = s.connected ? `<button class="btn quiet" data-act="nk-bootloader">Restart into flash mode</button>` : "";
+  const flashBtn = s.connected && s.restore == null ? `<button class="btn quiet" data-act="nk-bootloader">Restart into flash mode</button>` : "";
   const fnBoot = "Fn + \\";
   if (s.flashing && !s.connected) {
     return `<h2 class="h2">Firmware</h2>
@@ -865,7 +1003,7 @@ function firmwareSection(s) {
   return `<h2 class="h2">Firmware</h2>
     <p class="hint">This NK65 runs its original firmware, which lights the whole board one way at a time. kit's firmware (current QMK with VIA) adds per-key effects that run on the keyboard itself: ripples from the key you press, splashes, ink, afterglow, and calmer ones like aurora and lava.</p>
     <ol class="hint flash-steps">
-      <li>kit has already backed up your keymap and macros, and offers to put them back after flashing.</li>
+      <li>When you restart into flash mode from here, kit backs up your keymap and macros and offers to restore them after flashing.</li>
       <li>Download <b>kit-nk65.bin</b> from the download page, and QMK Toolbox from qmk.fm/toolbox. The one file fits both NK65 PCBs (v1 and v1.4).</li>
       <li>Click <b>Restart into flash mode</b> (or press ${fnBoot}, or plug the board in while holding Esc). Its lights go off.</li>
       <li>In QMK Toolbox, open the file and click Flash. It takes a few seconds.</li>
@@ -893,6 +1031,7 @@ function keyboardDevicePage() {
         cell("profile", "Profile", esc(activeKeyProfile().name), { cls: "text" }),
       ])}
       ${st.hint && !s.flashing ? `<p class="hint">${st.hint}</p>` : ""}
+      ${keyboardWarnings(s)}
       ${restoreSection(s)}
       ${firmwareSection(s)}
       <h2 class="h2">Lights</h2>
@@ -940,13 +1079,13 @@ function keyboardDevicePage() {
 
 async function activateLighting(id) {
   kv.fxGroup = null;
-  if (!(await keyboardSaver.flush())) return;
+  if (!(await flushKeyboard())) return;
   onKeyboardState(await invoke("activate_lighting", { id }));
   render();
 }
 
 async function activateKeyProfile(id) {
-  if (!(await keyboardSaver.flush())) return;
+  if (!(await flushKeyboard())) return;
   onKeyboardState(await invoke("activate_key_profile", { id }));
   kv.profileId = id;
   render();
@@ -955,34 +1094,78 @@ async function activateKeyProfile(id) {
 // Put one keycode on the selected key and keep kit's bookkeeping in step.
 function setKeycode(code) {
   const k = LAYOUT.nk65.keys.find((x) => x.id === kv.key);
-  if (!k) return;
-  freeIfUnused(writeKeys(kv.layer, [[k, code]])[0]);
+  if (!k || !canRemap()) return;
+  writeKeys(kv.layer, [[k, code]]);
   render();
 }
 
+// Capture the profile and matrix positions at click time. Slot changes must
+// reach kit before a key can start sending its new macro or switch code.
+const pendingKeys = new Map();
+const replacedCodes = new Set();
+let keyWrite = null;
+
+async function flushKeyboard() {
+  if (!(await keyboardSaver.flush())) return false;
+  if (keyWrite) return keyWrite;
+  if (!pendingKeys.size) return true;
+  const write = async () => {
+    while (pendingKeys.size) {
+      const [profile, edits] = pendingKeys.entries().next().value;
+      if (!kcfg().profiles.some(p => p.id === profile)) {
+        pendingKeys.delete(profile);
+      } else {
+        const keys = [...edits];
+        try {
+          await invoke("keyboard_set_keys", { profile, keys });
+        } catch (err) {
+          toast(`Couldn't save the keymap. ${err}`, 5000);
+          return false;
+        }
+        // Keep edits made while this batch was in flight.
+        for (const [i, code] of keys) if (edits.get(i) === code) edits.delete(i);
+        if (!edits.size) pendingKeys.delete(profile);
+      }
+      // Allocate new bindings before pointing a key at them, but never
+      // retire old ones until all the replacement keycodes are durable.
+      if (!pendingKeys.size) {
+        replacedCodes.forEach(freeIfUnused);
+        replacedCodes.clear();
+      }
+      if (!(await keyboardSaver.flush())) return false;
+    }
+    return true;
+  };
+  keyWrite = write().finally(() => { keyWrite = null; });
+  return keyWrite;
+}
+
 // Change keys of the open profile; the active one goes on the board too.
-// Returns the keycodes that were there.
 function writeKeys(layer, entries) {
   const s = kst();
+  if (!canRemap() || layer < 0 || layer >= s.layers) return;
   const p = keyProfile();
   const changes = [];
-  const olds = entries.map(([k, code]) => {
+  for (const [k, code] of entries) {
     const i = (layer * s.rows + k.r) * s.cols + k.c;
     const old = p.keymap[i];
-    if (old !== code) {
+    if (k.r < s.rows && k.c < s.cols && old !== code) {
+      replacedCodes.add(kitUsage(old));
       p.keymap[i] = code;
       changes.push([i, code]);
     }
-    return old;
-  });
-  if (changes.length) invoke("keyboard_set_keys", { profile: p.id, keys: changes });
-  return olds;
+  }
+  if (changes.length) {
+    const edits = pendingKeys.get(p.id) || new Map();
+    for (const [i, code] of changes) edits.set(i, code);
+    pendingKeys.set(p.id, edits);
+    queueMicrotask(flushKeyboard);
+  }
 }
 
 // Every key on a layer back to the factory keymap.
 function resetLayer(layer) {
-  const olds = writeKeys(layer, LAYOUT.nk65.keys.map((k) => [k, defaultKeycode(layer, k)]));
-  new Set(olds).forEach(freeIfUnused);
+  writeKeys(layer, LAYOUT.nk65.keys.map((k) => [k, defaultKeycode(layer, k)]));
   render();
 }
 
@@ -998,26 +1181,41 @@ function factoryKeymap() {
 
 // A kit-run key (F13+i or an onboard slot) no key in any profile uses any more is free again.
 function freeIfUnused(code) {
-  if (codeInUse(code)) return;
   const i = code - F13;
-  let changed = false;
+  const slot = code - macroCode(0);
   if (i >= 0 && i < KIT_KEYS && (kcfg().kitKeys[i] || kcfg().switchKeys[i])) {
+    if (codeInUse(code)) return;
     kcfg().kitKeys[i] = null;
     kcfg().switchKeys[i] = null;
-    changed = true;
-  }
-  const slot = code - macroCode(0);
-  if (slot >= 0 && slot < 32 && kcfg().onboard[slot]) {
+  } else if (slot >= 0 && slot < 32 && kcfg().onboard[slot]) {
+    if (codeInUse(code)) return;
     delete kcfg().onboard[slot];
-    changed = true;
+  } else {
+    return;
   }
-  if (changed) keyboardSaver.save(0);
+  keyboardSaver.save(0);
 }
 
-// A key left over from a deleted profile still sends its code, so that code isn't free.
-const freeKitKeys = () => Array.from({ length: KIT_KEYS }, (_, i) => i).filter((i) => !kcfg().kitKeys[i] && !kcfg().switchKeys[i] && !codeInUse(F13 + i));
+// Scan all saved keymaps once. Unbound F13–F24 keys can still be in use.
+function freeKitKeys() {
+  const { profiles, kitKeys, switchKeys } = kcfg();
+  const modTap = v12() ? 0x2000 : 0x6000;
+  let used = 0;
+  for (const p of profiles) {
+    for (const key of p.keymap) {
+      const i = kitUsage(key, modTap) - F13;
+      if (i >= 0 && i < KIT_KEYS) used |= 1 << i;
+    }
+  }
+  const free = [];
+  for (let i = 0; i < KIT_KEYS; i++) {
+    if (!kitKeys[i] && !switchKeys[i] && !(used & (1 << i))) free.push(i);
+  }
+  return free;
+}
 
-async function bindSwitchKey(target) {
+function bindSwitchKey(target) {
+  if (!canRemap()) return;
   let i = kcfg().switchKeys.indexOf(target);
   if (i < 0) i = freeKitKeys()[0] ?? -1;
   if (i < 0) {
@@ -1027,11 +1225,11 @@ async function bindSwitchKey(target) {
   kcfg().switchKeys[i] = target;
   // kit has to know the key before the board sends it.
   keyboardSaver.save(0);
-  if (!(await keyboardSaver.flush())) return;
   setKeycode(F13 + i);
 }
 
-async function bindMacroToKey(macroId) {
+function bindMacroToKey(macroId) {
+  if (!canRemap()) return;
   let code;
   if (kv.macroMode === "kit") {
     let i = kcfg().kitKeys.indexOf(macroId);
@@ -1061,7 +1259,6 @@ async function bindMacroToKey(macroId) {
   }
   // The macro has to be on the board before the key points at it.
   keyboardSaver.save(0);
-  if (!(await keyboardSaver.flush())) return;
   setKeycode(code);
 }
 
@@ -1124,18 +1321,38 @@ function setTklAction(action) {
   render();
 }
 
+// A drag changes just the touched key. Coalesce the count and Static card
+// to one update per display frame. The save still reconciles the full page.
+let paintFrame = 0;
+function refreshPaint() {
+  paintFrame = 0;
+  const head = $(".paint-heading");
+  if (!head) return;
+  const p = lightPreset();
+  morph(head, paintHeading(p));
+  const thumb = $('[data-act="light-fx"][data-v="1"] .fxthumb');
+  if (thumb) thumb.style.backgroundImage = `url(${lightingThumbnail(p)})`;
+}
+
 function paintKey(id) {
   const k = LAYOUT.proxtkl.keys.find((x) => x.id === id);
   if (!k || k.usage == null) return;
   const p = lightPreset();
   const z = zoneOf(k.usage);
   if (p.keys[z] === (kv.erase ? undefined : kv.brush)) return;
-  if (!kv.painted) rememberLighting();
-  kv.painted = true;
+  if (!kv.painted) {
+    rememberLighting();
+    kv.painted = true;
+    $('[data-act="light-undo"]').disabled = false;
+    $('[data-act="light-redo"]').disabled = true;
+  }
   if (kv.erase) delete p.keys[z];
   else p.keys[z] = kv.brush;
   keyboardSaver.save(150);
-  render();
+  const el = $(`.paintable [data-k="${k.id}"]`);
+  el.classList.toggle("painted", !kv.erase);
+  el.style.setProperty("--led", legacyBrightness(p.keys[z] || p.color1, p.brightness));
+  if (!paintFrame) paintFrame = requestAnimationFrame(refreshPaint);
 }
 
 function lightChanged(delay = 0) {
@@ -1148,15 +1365,18 @@ Object.assign(handlers, {
     go("keyboard", el.dataset.tab);
   },
   layer(el) {
+    stopListening();
     kv.layer = Number(el.dataset.v);
     render();
   },
   "kprofile-open"(el) {
+    stopListening();
     setHotkeyCapture(null);
     kv.profileId = el.dataset.id;
     render();
   },
   "kprofile-new"() {
+    stopListening();
     const p = { id: newId(), name: `Profile ${kcfg().profiles.length + 1}`, keymap: kst().keymap.length ? factoryKeymap() : [], hotkey: null };
     kcfg().profiles.push(p);
     kv.profileId = p.id;
@@ -1165,6 +1385,7 @@ Object.assign(handlers, {
     focusTitle();
   },
   "kprofile-duplicate"() {
+    stopListening();
     const p = structuredClone(keyProfile());
     p.id = newId();
     p.name = `${p.name} copy`;
@@ -1175,20 +1396,25 @@ Object.assign(handlers, {
     render();
   },
   "kprofile-delete"() {
+    stopListening();
     const p = keyProfile();
     armDelete(p.id, async () => {
       const i = kcfg().profiles.indexOf(p);
       const next = kcfg().profiles[i ? i - 1 : 1];
-      if (p.id === kcfg().activeProfile) await activateKeyProfile(next.id);
+      if (p.id === kcfg().activeProfile) {
+        await activateKeyProfile(next.id);
+        if (kcfg().activeProfile !== next.id) return;
+      }
       kcfg().profiles = kcfg().profiles.filter((q) => q.id !== p.id);
       kv.profileId = next.id;
-      new Set(p.keymap).forEach(freeIfUnused);
+      new Set(p.keymap.map(code => kitUsage(code))).forEach(freeIfUnused);
       kcfg().switchKeys = kcfg().switchKeys.map((v) => (v === p.id ? null : v));
       keyboardSaver.save(0);
       toast(`Deleted "${p.name}"`);
     });
   },
   "kprofile-activate"() {
+    stopListening();
     activateKeyProfile(keyProfile().id);
   },
   "key-pick"(el) {
@@ -1215,6 +1441,7 @@ Object.assign(handlers, {
     bindSwitchKey(el.dataset.v);
   },
   "kc-listen"() {
+    if (!canRemap()) return;
     setHotkeyCapture(null);
     kv.listening = true;
     invoke("pause_hotkeys");
@@ -1278,10 +1505,11 @@ Object.assign(handlers, {
   "light-fx"(el) {
     const p = lightPreset();
     const id = Number(el.dataset.v);
-    if (fxOf(p).id === id && (p.brightness || !id)) return;
+    const current = fxOf(p).id;
+    if (current === id && (p.brightness || !id)) return;
     rememberLighting();
     // The current card again keeps its "only the latest press" choice.
-    if (fxOf(p).id !== id) p.effect = id;
+    if (current !== id) p.effect = id;
     if (p.effect !== 0 && p.brightness === 0) p.brightness = 80;
     lightChanged();
   },
@@ -1305,7 +1533,11 @@ Object.assign(handlers, {
   },
   "light-hit"(el) {
     sim.hit(el.dataset.k);
-    watchLighting();
+    paintPreview();
+  },
+  "light-pause"() {
+    previewPaused = !previewPaused;
+    render();
   },
   "light-color"(el) {
     if (lightPreset()[el.dataset.field] === el.dataset.c) return;
@@ -1347,8 +1579,8 @@ Object.assign(handlers, {
   "nk-restore-skip"() {
     invoke("keyboard_restore", { apply: false });
   },
-  "nk-bootloader"() {
-    invoke("keyboard_bootloader");
+  async "nk-bootloader"() {
+    if (await flushSaves()) await invoke("keyboard_bootloader");
   },
   "nk-firmware-page"() {
     invoke("keyboard_firmware_page");
@@ -1394,7 +1626,7 @@ function hsInput(el) {
   lightPreset()[el.dataset.slot] = c;
   box.querySelector(".cbig").style.setProperty("--c", c);
   box.querySelector(".sat").style.setProperty("--hue", hsHex(h, 1));
-  invoke("preview_lighting", { preset: lightPreset() });
+  previewInput();
 }
 
 function beginLightSlider(el) {
@@ -1409,7 +1641,7 @@ function sliderInput(el, field, label) {
   lightPreset()[field] = v;
   const l = $(label);
   if (l) l.textContent = `${v}%`;
-  invoke("preview_lighting", { preset: lightPreset() });
+  previewInput(field);
 }
 
 Object.assign(changeFields, {
@@ -1482,6 +1714,7 @@ window.addEventListener("blur", () => (kv.painting = false));
 function stopListening() {
   if (kv.listening) invoke("resume_hotkeys");
   kv.listening = false;
+  kv.pendingMod = null;
 }
 
 // "Press a key" on the NK65 Keys page: the key (plus modifiers) becomes the keycode.
@@ -1518,12 +1751,29 @@ function captureKeycodeUp(e) {
 }
 
 function leaveKeyboard() {
+  if (keyCapture?.kind === "kbkey") cancelCombo();
+  stopLighting();
+  cancelAnimationFrame(inputFrame);
+  cancelAnimationFrame(paintFrame);
+  inputFrame = paintFrame = 0;
   stopListening();
   setHotkeyCapture(null);
   kv.painting = false;
 }
 
+function onKeyboardStatus(status) {
+  const previous = kst();
+  K.status = status;
+  const changed = previous.connected !== status.connected || previous.protocol !== status.protocol
+    || previous.layers !== status.layers || previous.rows !== status.rows || previous.cols !== status.cols
+    || previous.keymap.length !== status.keymap.length;
+  if (kv.listening && (changed || !canRemap())) stopListening();
+  return changed;
+}
+
 function onKeyboardState(payload) {
+  if (payload.config.activeProfile !== kcfg().activeProfile) stopListening();
+  onKeyboardStatus(payload.status);
   if (payload.config.active !== kcfg().active) {
     kv.painting = false;
     kv.fxGroup = null;
@@ -1532,12 +1782,17 @@ function onKeyboardState(payload) {
       keyboardSaver.save(0);
     }
   }
-  if (keyboardSaver.unsaved() || lightSlider) {
-    // Keymaps only change through the backend, so its copy is always the newest.
+  if (keyboardSaver.unsaved() || pendingKeys.size || lightSlider) {
+    // A tray event can predate the slot assignment whose key write is
+    // still outstanding. Keep its binding and overlay the queued keys below.
     const fresh = new Map(payload.config.profiles.map((p) => [p.id, p.keymap]));
     for (const p of kcfg().profiles) p.keymap = fresh.get(p.id) ?? p.keymap;
     K = { ...payload, config: { ...kcfg(), active: payload.config.active, activeProfile: payload.config.activeProfile } };
   } else {
     K = payload;
+  }
+  for (const [profile, edits] of pendingKeys) {
+    const p = kcfg().profiles.find(p => p.id === profile);
+    if (p) for (const [i, code] of edits) if (i < p.keymap.length) p.keymap[i] = code;
   }
 }

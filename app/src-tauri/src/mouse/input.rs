@@ -322,6 +322,8 @@ unsafe fn hook_thread() {
             MSG_KEYBOARD_OFF
                 if MODE.load(Ordering::SeqCst) == MODE_OFF && !KEYS_BOUND.load(Ordering::SeqCst) && !KEY_WATCH.load(Ordering::SeqCst) =>
             {
+                // After removing the hook we won't see a physical key-up.
+                release_held_keys();
                 keyboard.remove();
             }
             _ => {}
@@ -362,13 +364,34 @@ fn release_held() {
             }
         }
     }
-    for (i, held) in KEY_HELD.iter().enumerate() {
+    release_held_keys();
+}
+
+fn release_held_keys() {
+    drain_keys(&KEY_HELD, |scan, ext| {
+        if let Some(tx) = EXEC.get() {
+            let _ = tx.send(exec::Msg::Key { scan, ext, down: false });
+        }
+    });
+}
+
+fn drain_keys(keys: &[AtomicBool], mut release: impl FnMut(u16, bool)) {
+    for (i, held) in keys.iter().enumerate() {
         if held.swap(false, Ordering::Relaxed) {
-            if let Some(tx) = EXEC.get() {
-                let _ = tx.send(exec::Msg::Key { scan: (i % 256) as u16, ext: i >= 256, down: false });
-            }
+            release((i % 256) as u16, i >= 256);
         }
     }
+}
+
+#[test]
+fn removing_the_keyboard_hook_releases_each_intercepted_key_once() {
+    let keys = [const { AtomicBool::new(false) }; 512];
+    keys[0x1d].store(true, Ordering::Relaxed);
+    keys[0x11d].store(true, Ordering::Relaxed);
+    let mut up = vec![];
+    drain_keys(&keys, |scan, ext| up.push((scan, ext)));
+    drain_keys(&keys, |_, _| panic!("duplicate release"));
+    assert_eq!(up, [(0x1d, false), (0x1d, true)]);
 }
 
 /// A hidden top-level window, only there to receive WM_POWERBROADCAST

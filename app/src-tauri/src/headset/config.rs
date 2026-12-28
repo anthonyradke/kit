@@ -462,7 +462,7 @@ impl Config {
 
     /// Add the presets of `other` that this config lacks.
     pub fn add_from(&mut self, other: Config) {
-        add_items(&mut self.presets, other.presets, |p| &mut p.id, |p| &mut p.name);
+        add_items(&mut self.presets, other.presets, |p| (&p.id, &p.name), |p| (&mut p.id, &mut p.name));
     }
 
     /// Repair anything the UI or a hand-edited file could get wrong.
@@ -470,26 +470,15 @@ impl Config {
         if self.presets.is_empty() {
             self.presets = seed_presets();
         }
+        // Move the old shared Bass setting onto each preset once.
+        let old_bass = if self.headset.bass.is_finite() { self.headset.bass } else { 0.0 };
+        self.headset.bass = 0.0;
         for p in &mut self.presets {
             if !crate::store::valid_id(&p.id) {
                 p.id = new_id();
             }
-            p.bands.resize(arctis::BANDS, Band::default());
-            for b in &mut p.bands {
-                b.freq = b.freq.clamp(arctis::FREQ_MIN, arctis::FREQ_MAX);
-                // The headset works in 0.5 dB steps.
-                b.gain = (b.gain.clamp(arctis::GAIN_MIN, arctis::GAIN_MAX) * 2.0).round() / 2.0;
-                b.q = if b.q.is_finite() { b.q.clamp(arctis::Q_MIN, arctis::Q_MAX) } else { 0.707 };
-                b.q = (b.q * 1000.0).round() / 1000.0;
-            }
-        }
-        let step = |g: f32| if g.is_finite() { (g.clamp(-TONE_MAX, TONE_MAX) * 10.0).round() / 10.0 } else { 0.0 };
-        // kit 0.9's bass slider applied to every preset: move it onto each
-        // preset's Bass (an 80 Hz peak rather than a 60 Hz shelf, near enough).
-        let old_bass = if self.headset.bass.is_finite() { self.headset.bass } else { 0.0 };
-        self.headset.bass = 0.0;
-        for p in &mut self.presets {
-            p.tone = Tone { bass: step(p.tone.bass + old_bass), voice: step(p.tone.voice), treble: step(p.tone.treble) };
+            p.tone.bass += old_bass;
+            p.normalize_eq();
         }
         if !self.presets.iter().any(|p| p.id == self.active) {
             self.active = self.presets[0].id.clone();
@@ -510,6 +499,26 @@ impl Config {
 pub const EQ_RATE: f64 = 48000.0;
 
 impl Preset {
+    fn normalize_eq(&mut self) {
+        self.bands.resize(arctis::BANDS, Band::default());
+        for b in &mut self.bands {
+            b.freq = b.freq.clamp(arctis::FREQ_MIN, arctis::FREQ_MAX);
+            // The headset works in 0.5 dB steps.
+            b.gain = (b.gain.clamp(arctis::GAIN_MIN, arctis::GAIN_MAX) * 2.0).round() / 2.0;
+            b.q = if b.q.is_finite() { b.q.clamp(arctis::Q_MIN, arctis::Q_MAX) } else { 0.707 };
+            b.q = (b.q * 1000.0).round() / 1000.0;
+        }
+        let step = |g: f32| if g.is_finite() { (g.clamp(-TONE_MAX, TONE_MAX) * 10.0).round() / 10.0 } else { 0.0 };
+        self.tone = Tone { bass: step(self.tone.bass), voice: step(self.tone.voice), treble: step(self.tone.treble) };
+    }
+
+    /// Validate a drag preview without constructing all the factory presets.
+    pub fn preview(bands: Vec<Band>, tone: Tone) -> Self {
+        let mut preset = Self { id: String::new(), name: String::new(), bands, tone };
+        preset.normalize_eq();
+        preset
+    }
+
     /// The bands and the tone sliders as kit's EQ APO runs them (in
     /// Equalizer APO's text format through `kit_eq::Curve`). Unlike the
     /// headset, it has room for every slider.
@@ -678,6 +687,17 @@ mod tests {
         // It is never written back, so it moves only once.
         let json = serde_json::to_value(&c).unwrap();
         assert!(json["headset"].get("bass").is_none());
+    }
+
+    #[test]
+    fn preview_and_save_put_the_same_curve_on_the_endpoint() {
+        let bands = vec![Band { freq: 2, gain: 9.85, q: 90.0, enabled: true, ..Band::default() }];
+        let tone = Tone { bass: 20.0, voice: 1.16, treble: -25.0 };
+        let preview = Preset::preview(bands.clone(), tone);
+        let mut saved = Config { presets: vec![Preset { bands, tone, ..Default::default() }], ..Default::default() };
+        saved.normalize();
+        let curve = |p: &Preset| p.to_curve(Preamp::Auto).to_string();
+        assert_eq!(curve(&preview), curve(saved.active_preset()));
     }
 
     #[test]

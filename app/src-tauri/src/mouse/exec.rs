@@ -152,7 +152,7 @@ impl Executor {
             Action::Keys { keys } => keys.iter().rev().for_each(|k| input::send_key(k, false)),
             Action::DpiShift { .. } => self.device(Cmd::TempDpi(None)),
             Action::Macro { id } => {
-                let held = self.macro_def(id).is_some_and(|m| m.mode == PlayMode::WhileHeld);
+                let held = self.macro_mode(id) == Some(PlayMode::WhileHeld);
                 if held {
                     if let Some(run) = self.running.remove(id) {
                         run.cancel();
@@ -185,15 +185,24 @@ impl Executor {
         core.config.macro_by_id(id).cloned()
     }
 
+    fn macro_mode(&self, id: &str) -> Option<PlayMode> {
+        let shared = self.app.state::<Shared>();
+        let core = shared.core.lock().unwrap();
+        core.config.macro_by_id(id).map(|m| m.mode)
+    }
+
     fn press_macro(&mut self, id: &str) {
-        let Some(m) = self.macro_def(id) else { return };
         self.running.retain(|_, r| !r.done.load(Ordering::SeqCst));
         if let Some(run) = self.running.get(id) {
             // Toggle stops a running loop; other modes ignore presses while playing.
-            if m.mode == PlayMode::Toggle {
+            if self.macro_mode(id) == Some(PlayMode::Toggle) {
                 run.cancel();
                 self.running.remove(id);
             }
+            return;
+        }
+        let Some(m) = self.macro_def(id) else { return };
+        if m.steps.is_empty() {
             return;
         }
         let run = match m.mode {
@@ -252,8 +261,23 @@ impl Run {
     }
 }
 
+// Mirror send_key: an onboard macro may have no virtual key at all. Store
+// references into the recording so a repeated press can't grow the list.
+fn track_key<'a>(held: &mut Vec<&'a KeyRef>, key: &'a KeyRef, down: bool) {
+    let same = |other: &&KeyRef| {
+        other.ext == key.ext && other.scan == key.scan && (key.scan != 0 || other.vk == key.vk)
+    };
+    if let Some(i) = held.iter().position(same) {
+        if !down {
+            held.remove(i);
+        }
+    } else if down {
+        held.push(key);
+    }
+}
+
 fn play(run: &Run, steps: &[Step], times: Option<u32>) {
-    let mut held_keys: Vec<KeyRef> = Vec::new();
+    let mut held_keys = Vec::new();
     let mut held_buttons: Vec<MouseButton> = Vec::new();
     let has_delay = steps.iter().any(|s| matches!(s, Step::Delay { ms } if *ms > 0));
     let mut iteration = 0u32;
@@ -266,18 +290,14 @@ fn play(run: &Run, steps: &[Step], times: Option<u32>) {
             match step {
                 Step::Key { key, down } => {
                     input::send_key(key, *down);
-                    if *down {
-                        held_keys.push(key.clone());
-                    } else {
-                        held_keys.retain(|k| k.vk != key.vk);
-                    }
+                    track_key(&mut held_keys, key, *down);
                 }
                 Step::Mouse { button, down } => {
                     input::send_mouse(*button, *down);
-                    if *down {
-                        held_buttons.push(*button);
-                    } else {
+                    if !down {
                         held_buttons.retain(|b| b != button);
+                    } else if !held_buttons.contains(button) {
+                        held_buttons.push(*button);
                     }
                 }
                 Step::Delay { ms } => {
@@ -293,10 +313,48 @@ fn play(run: &Run, steps: &[Step], times: Option<u32>) {
         }
     }
     // Never leave keys or buttons stuck down.
-    for key in held_keys.iter().rev() {
+    for key in held_keys.into_iter().rev() {
         input::send_key(key, false);
     }
     for button in held_buttons.iter().rev() {
         input::send_mouse(*button, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(scan: u16, ext: bool, vk: u16) -> KeyRef {
+        KeyRef { scan, ext, vk, name: String::new() }
+    }
+
+    #[test]
+    fn cancelling_an_imported_chord_still_releases_the_modifier() {
+        let shift = key(0x2a, false, 0);
+        let a = key(0x1e, false, 0);
+        let mut held = Vec::new();
+        track_key(&mut held, &shift, true);
+        track_key(&mut held, &a, true);
+        track_key(&mut held, &a, false);
+        assert_eq!(held, vec![&shift]);
+    }
+
+    #[test]
+    fn held_keys_distinguish_extended_keys_and_fall_back_to_virtual_keys() {
+        let left = key(0x1d, false, 17);
+        let right = key(0x1d, true, 17);
+        let a = key(0, false, 65);
+        let b = key(0, false, 66);
+        let mut held = Vec::new();
+        for _ in 0..100 {
+            for k in [&left, &right, &a, &b] {
+                track_key(&mut held, k, true);
+            }
+        }
+        assert_eq!(held.len(), 4);
+        track_key(&mut held, &right, false);
+        track_key(&mut held, &a, false);
+        assert_eq!(held, vec![&left, &b]);
     }
 }

@@ -46,14 +46,37 @@ function go(page, tab) {
 
 // ---------- chrome ----------
 
+let statusFrame = 0;
+let statusOnPage = false;
+
+// Full configuration events and local edits stay synchronous. Status-only
+// bursts share a frame and can often update just the small device rail.
+function queueStatus(visible) {
+  statusOnPage ||= visible;
+  if (statusFrame) return;
+  statusFrame = requestAnimationFrame(() => {
+    statusFrame = 0;
+    if (statusOnPage) {
+      hardwareChange = true;
+      render();
+    } else {
+      renderRail();
+      refreshPicker();
+    }
+  });
+}
+
 function render() {
+  if (statusFrame) cancelAnimationFrame(statusFrame);
+  statusFrame = 0;
+  statusOnPage = false;
   if (!M || !H || !K || !A) return;
   document.body.classList.toggle("in-setup", !A.setupDone);
   renderUpdate();
   if (!A.setupDone) {
-    morph($("#rail"), "");
-    morph($("#tb-title"), "Setup");
-    morph($("#tabs"), "");
+    morphChrome($("#rail"), "");
+    morphChrome($("#tb-title"), "Setup");
+    morphChrome($("#tabs"), "");
     morph($("#main"), setupPage());
     return;
   }
@@ -62,6 +85,7 @@ function render() {
   renderRail();
   renderTitle();
   morph($("#main"), pageHtml());
+  if (view[view.page] === "macros") revealMacro();
   watchGraph();
   if (view.page === "keyboard" && view.keyboard === "lighting") watchLighting();
   flashChangedCells();
@@ -85,15 +109,16 @@ function pageHtml() {
 
 function renderTitle() {
   const p = PAGES[view.page];
-  morph($("#tb-title"), p ? esc(p.title()) : view.page === "settings" ? "Settings" : "Home");
+  morphChrome($("#tb-title"), p ? esc(p.title()) : view.page === "settings" ? "Settings" : "Home");
   const sections = view.page === "settings" ? SETTINGS_TABS : p?.tabs || [];
   const tabs = sections.map(([id, label]) => `<button class="tab ${view[view.page] === id ? "on" : ""}" ${view[view.page] === id ? 'aria-current="page"' : ""} data-act="go" data-page="${view.page}" data-tab="${id}">${label}</button>`).join("");
-  morph($("#tabs"), tabs);
+  morphChrome($("#tabs"), tabs);
 }
 
 // Always in the title bar: a quiet icon that checks for updates, which turns into a labelled
 // button when a new version is waiting, and shows the download while it installs.
 function renderUpdate() {
+  syncEditLock();
   const el = $("#upd");
   if (!upd.current) {
     el.hidden = true;
@@ -119,7 +144,7 @@ function renderUpdate() {
   el.disabled = upd.progress != null;
   el.title = title;
   el.setAttribute("aria-label", title);
-  morph(el, html);
+  morphChrome(el, html);
 }
 
 function renderRail() {
@@ -141,7 +166,7 @@ function renderRail() {
       return item("headset", `${pip(headsetStatus())}<img src="${productImg("headset")}" alt="" />${bat(h) || '<span class="ri-label">Headset</span>'}`, PRODUCTS.headset.name);
     },
   };
-  morph(
+  morphChrome(
     $("#rail"),
     item("home", `${icons.home}<span class="ri-label">Home</span>`, "Home") +
       devices().map((d) => dev[d]()).join("") +
@@ -307,17 +332,15 @@ function startSetup() {
 async function finishSetup() {
   const d = setupDraft();
   const config = {
-    ...A,
     setupDone: true,
     mouse: d.mouse ? { color: d.mouseColor } : null,
     keyboard: d.keyboard ? { model: d.keyboardModel, color: "white" } : null,
     headset: d.headset ? { color: d.headsetColor } : null,
-    hideTaskbarBattery: !!A.hideTaskbarBattery,
   };
   try {
     if (!(await flushSaves())) return;
     if (config.keyboard?.model !== A.keyboard?.model) lightingHistory.clear();
-    A = await invoke("app_save", { config });
+    await saveApp(config);
   } catch (err) {
     toast(`Couldn't save: ${err}`);
     return;
@@ -364,6 +387,9 @@ function generalSettings() {
     <h2 class="h2">Shortcuts</h2>
     <div class="row"><div class="rtitle">Quick switch</div>${hotkeyHtml("Ctrl+K")}</div>
     <div class="row"><div class="rtitle">Undo and redo in Sound, Lighting and Macros</div><div class="inline">${hotkeyHtml("Ctrl+Z")} ${hotkeyHtml("Ctrl+Shift+Z")}</div></div>
+    <div class="row"><div class="rtitle">Go to a step in a long macro</div>${hotkeyHtml("Ctrl+G")}</div>
+    ${A.loadouts.filter(l => l.hotkey).map(l => `<div class="row"><div class="rtitle">Loadout · ${esc(l.name)}</div>${hotkeyHtml(l.hotkey)}</div>`).join("")}
+    ${errorsHtml()}
     <div class="row"><div class="rtitle">Full screen</div>${hotkeyHtml("F11")}</div>
     <p class="hint">Closing the window keeps kit running. Choose Quit in the tray menu to exit.</p>`;
 }
@@ -416,6 +442,7 @@ function audioEffectsSection() {
   return `<h2 class="h2">Audio effects</h2>
     <div class="row col">
       ${lines.length ? lines.join("") : `<p class="hint">Neither noise suppression (Mic page) nor kit's EQ (Sound page) is installed.</p>`}
+      ${H.effectError ? `<div class="state-line bad">${esc(H.effectError)}</div>` : ""}
       <div class="row-head">
         <div><div class="rtitle">Repair</div><p class="hint">Puts noise suppression and kit's EQ back on the headset after a driver update, replaces missing or old files, takes them off devices they were left on and restarts Windows audio (sound stops for a second). Windows asks for permission once.</p></div>
         <button class="btn quiet" data-act="repair-effects" ${repairing ? "disabled" : ""}>${icons.shield}${repairing ? "Repairing…" : "Repair"}</button>
@@ -466,6 +493,7 @@ function importPanel() {
     <div><div class="rtitle">${esc(fileName(info.path))}</div><p class="hint">Exported from kit ${esc(info.version)}.</p></div>
     ${part("mouse", "Mouse and macros", info.mouse && `${counted(info.mouse.profiles, "profile")}, ${counted(info.mouse.macros, "macro")}`)}
     ${part("keyboard", "Keyboard", keyboard, k?.fits, k && `Made for a ${esc(PRODUCTS[k.model].name)}, so it can't go on ${A.keyboard ? "this keyboard" : "this PC"}.`)}
+    ${imp.keyboard && k?.model === "nk65" && k.canAddKeymaps === false ? `<p class="hint warn">The firmware uses different keycodes. Add will import lighting only and skip the key profiles. Replace will translate key profiles for this keyboard.</p>` : ""}
     ${part("headset", "Headset", info.headset && `${counted(info.headset.presets, "EQ preset")} and its settings`)}
     <p class="hint">Add keeps everything you have and brings in what's new, without its shortcuts. Replace swaps what's ticked for the file's. Either way kit first saves your current settings as a before-import file next to the files below, keeping the last five.</p>
     <div class="btn-row">
@@ -476,8 +504,31 @@ function importPanel() {
   </div>`;
 }
 
+// Settings and loadouts share app.json. Merge with the last successful
+// write, even if another control changed while that write was in flight.
+let savingApp = null;
+function saveApp(changes) {
+  const save = async () => {
+    A = await invoke("app_save", { config: { ...A, ...changes } });
+  };
+  const write = savingApp ? savingApp.then(save, save) : save();
+  savingApp = write;
+  return write.finally(() => {
+    if (savingApp === write) savingApp = null;
+  });
+}
+
 // What a save is still holding back has to reach the backend before it reads its settings.
-const flushSaves = async () => (await Promise.all([mouseSaver.flush(), keyboardSaver.flush(), headsetSaver.flush()])).every(Boolean);
+async function flushSaves() {
+  if (recording) await stopRecording();
+  if (recording) return false;
+  try {
+    while (savingApp) await savingApp;
+  } catch {
+    return false; // The control that initiated the write shows its error.
+  }
+  return (await Promise.all([mouseSaver.flush(), flushKeyboard(), headsetSaver.flush()])).every(Boolean);
+}
 
 const THEMES = [
   ["graphite", "Graphite", "Warm graphite and label ink"],
@@ -580,12 +631,7 @@ Object.assign(handlers, {
     else toast("kit is up to date");
   },
   async "install-update"() {
-    if (!(await flushSaves())) return;
-    try {
-      await invoke("install_update");
-    } catch (err) {
-      toast(`Update failed: ${err}`);
-    }
+    await requestExit("update");
   },
   async "settings-export"() {
     if (!(await flushSaves())) return;
@@ -707,7 +753,7 @@ function toggleDevice(dev, on) {
 Object.assign(changeFields, {
   async "taskbar-battery"(el) {
     try {
-      A = await invoke("app_save", { config: { ...A, hideTaskbarBattery: !el.checked } });
+      await saveApp({ hideTaskbarBattery: !el.checked });
     } catch (err) {
       toast(`Couldn't save: ${err}`);
     }
@@ -760,10 +806,22 @@ document.addEventListener("keyup", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
+  if (editLocked) return;
   if ($("#picker").open) return pickerKeydown(e);
   if (captureKeycode(e)) return;
   if (forwardKey(e, true)) return;
   if (captureHotkey(e)) return;
+  const jump = $("#step-jump");
+  if (jump && !jump.disabled && e.ctrlKey && !e.altKey && !e.shiftKey && e.code === "KeyG") {
+    e.preventDefault();
+    jump.select();
+    return;
+  }
+  if (e.key === "Enter" && e.target === jump) {
+    e.preventDefault();
+    jumpToStep();
+    return;
+  }
   if (A?.setupDone && e.ctrlKey && !e.altKey && !e.shiftKey && e.code === "KeyK") {
     e.preventDefault();
     if (!e.repeat) handlers["quick-open"]();
@@ -788,23 +846,86 @@ document.addEventListener("keydown", (e) => {
 
 // ---------- window ----------
 
-// Alt+F4 and the title bar both destroy the webview after this callback.
-appWindow.onCloseRequested(async (event) => {
+// Tray Quit and Update must wait for the same writes as Alt+F4. A tray
+// action can arrive while the editor is minimized, even in the middle of a drag.
+async function finishEdits() {
+  if (imp?.busy) {
+    toast("Wait for the import to finish.");
+    return false;
+  }
+  cancelMacroTest();
   if (document.activeElement?.matches("input")) document.activeElement.blur();
-  if (recording) await stopRecording();
   if (drag) endDrag();
   if (toneSlider) {
+    toneSlider = null;
     cancelPreview();
     headsetSaver.save(0);
   }
-  if (lightSlider) keyboardSaver.save(0);
-  if (!(await flushSaves())) {
-    event.preventDefault();
-    showPicker("editor", `<header><h2 id="picker-title">Some changes couldn’t be saved</h2></header>
-      <p class="hint">Keep the window open to retry your changes, or close and lose unsaved edits.</p>
-      <footer><button class="btn quiet" data-act="discard-close">Close without saving</button>
-      <button class="btn" data-act="picker-close">Keep editing</button></footer>`);
+  if (lightSlider) {
+    lightSlider = null;
+    keyboardSaver.save(0);
   }
+  if (await flushSaves()) return true;
+  if (picker.open && $("#loadout-error")) return false;
+  showPicker("editor", `<header><h2 id="picker-title">Some changes couldn’t be saved</h2></header>
+    <p class="hint">Keep the window open to retry your changes, or close and lose unsaved edits.</p>
+    <footer><button class="btn quiet" data-act="discard-close">Close without saving</button>
+    <button class="btn" data-act="picker-close">Keep editing</button></footer>`);
+  return false;
+}
+
+let exiting = false, installingUpdate = false, editLocked = false;
+
+// The installer exits directly after downloading. Keep the editor locked
+// until then, even in a new window opened during a tray-initiated download.
+function syncEditLock() {
+  const updating = installingUpdate || upd.progress != null;
+  const locked = exiting || updating || !!imp?.busy;
+  if (editLocked !== locked) {
+    editLocked = locked;
+    for (const el of document.querySelectorAll(".shell, #tabs, .quick-open, #picker")) el.inert = locked;
+  }
+  const screen = $("#installing");
+  if (screen.hidden === updating) screen.hidden = !updating;
+  if (updating) $("#install-progress").value = upd.progress || 0;
+}
+
+async function requestExit(action) {
+  if (installingUpdate || upd.progress != null) {
+    if (action === "quit") await invoke("quit");
+    return action !== "update";
+  }
+  if (exiting) return false;
+  exiting = true;
+  try {
+    syncEditLock();
+    if (!(await finishEdits())) {
+      await appWindow.unminimize();
+      await appWindow.setFocus();
+      return false;
+    }
+    if (action === "quit") await invoke("quit");
+    if (action === "update") {
+      if (picker.open) picker.close();
+      stopListening();
+      setHotkeyCapture(null);
+      cancelCombo();
+      installingUpdate = true;
+      syncEditLock();
+      await invoke("install_update");
+    }
+    return true;
+  } catch (err) {
+    toast(`${action === "update" ? "Update failed" : "Couldn't close kit"}: ${err}`);
+    return false;
+  } finally {
+    exiting = installingUpdate = false;
+    syncEditLock();
+  }
+}
+
+appWindow.onCloseRequested(async (event) => {
+  if (!(await requestExit("close"))) event.preventDefault();
 });
 handlers["discard-close"] = () => appWindow.destroy();
 
@@ -836,36 +957,65 @@ syncMaxButton();
 // ---------- boot ----------
 
 (async () => {
-  [M, H, K, A, autostart, upd] = await Promise.all([
-    invoke("mouse_state"),
-    invoke("headset_state"),
-    invoke("keyboard_state"),
-    invoke("app_config"),
-    invoke("get_autostart"),
-    invoke("update_state"),
+  // Subscribe before taking the snapshots. A battery or connection change
+  // between the two may be the worker's last event for hours.
+  let pending = [];
+  const subscribe = (name, handler) => listen(name, ({payload}) => {
+    if (pending) pending.push([handler, payload]);
+    else return handler(payload);
+  });
+  const state = (fn) => (p) => {
+    fn(p);
+    if (!A.setupDone) return;
+    hardwareChange = true;
+    // A window-initiated switch already renders once all workers reply.
+    if (!switching && !imp?.busy) render();
+  };
+  const status = (device, fn) => (p) => {
+    const bindingsChanged = fn(p);
+    if (!A.setupDone) return;
+    const macros = view[view.page] === "macros";
+    const visible = view.page === "home" || (view.page === device && !macros) || (macros && bindingsChanged)
+      || (device === "headset" && view.page === "settings" && view.settings === "diagnostics");
+    queueStatus(visible);
+  };
+  const snapshots = Promise.all([
+    subscribe("mouse-state", state(onMouseState)),
+    subscribe("stop-macros", cancelMacroTest),
+    subscribe("tray-action", requestExit),
+    subscribe("mouse", status("mouse", p => { M.device = p; })),
+    subscribe("keyboard-state", state(onKeyboardState)),
+    subscribe("keyboard", status("keyboard", onKeyboardStatus)),
+    subscribe("headset-state", state(onHeadsetState)),
+    subscribe("noise-suppression", state(on => { hcfg().mic.denoise = on; })),
+    subscribe("headset", status("headset", p => { H.headset = p; })),
+    subscribe("audio", status("headset", p => { H.audio = p; })),
+    subscribe("audio-write-error", message => {
+      H.effectError = message;
+      if (message) toast(message, 7000);
+      if (view.page === "settings" && view.settings === "diagnostics") render();
+    }),
+    subscribe("mic-test", onMicTest),
+    subscribe("update", p => {
+      upd = p;
+      if (view.page === "settings" && view.settings === "general") render();
+      else {
+        renderUpdate();
+        if (A.setupDone) renderRail();
+      }
+    }),
+  ]).then(() => Promise.all([
+    invoke("mouse_state"), invoke("headset_state"), invoke("keyboard_state"), invoke("update_state"),
+  ]));
+  [[M, H, K, upd], A, autostart, settingsProblems] = await Promise.all([
+    snapshots, invoke("app_config"), invoke("get_autostart"), invoke("settings_problems").catch(() => []),
   ]);
-  settingsProblems = (await invoke("settings_problems").catch(() => null)) || [];
+  settingsProblems ||= [];
   if (settingsProblems.length) toast("Some settings couldn't be read, so kit started with defaults. Settings has the details.", 8000);
   mv.profileId = mcfg().active;
+  for (const [handler, payload] of pending) handler(payload);
+  pending = null;
+  await invoke("editor_ready");
   render();
   if (!A.setupDone) detect();
-
-  // State pushed by the backend (tray clicks, hotkeys, side buttons, hardware) is a hardware change.
-  const hw = (fn) => (e) => {
-    fn(e.payload);
-    hardwareChange = true;
-    render();
-  };
-  await listen("mouse-state", hw(onMouseState));
-  await listen("mouse", hw((p) => (M.device = p)));
-  await listen("keyboard-state", hw(onKeyboardState));
-  await listen("keyboard", hw((p) => (K.status = p)));
-  await listen("headset-state", hw(onHeadsetState));
-  await listen("headset", hw((p) => (H.headset = p)));
-  await listen("audio", hw((p) => (H.audio = p)));
-  await listen("mic-test", (e) => onMicTest(e.payload));
-  await listen("update", (e) => {
-    upd = e.payload;
-    render();
-  });
 })();

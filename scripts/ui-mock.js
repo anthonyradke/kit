@@ -121,9 +121,12 @@
     detect_devices: () => new Promise((r) => setTimeout(() => r({ mouse: true, headset: true, keyboard: kb === "none" ? null : kb === "proxtkl" ? "proxtkl" : "nk65" }), 600)),
     vendor_apps: () => (q.get("ghub") ? ["Logitech G HUB"] : []),
     app_save: ({ config }) => (A = config),
-    keyboard_save: ({ config }) => ((K.config = config), K),
-    mouse_save: ({ config }) => ((M.config = config), M),
-    headset_save: ({ config }) => ((H.config = config), H),
+    keyboard_save: ({ config }) => { K.config = config; },
+    mouse_save: ({ config }) => {
+      M.config = config;
+      return { dpiStage: M.dpiStage, hotkeyErrors: M.hotkeyErrors };
+    },
+    headset_save: ({ config }) => { H.config = config; },
     activate_lighting: ({ id }) => ((K.config.active = id), K),
     activate_key_profile: ({ id }) => ((K.config.activeProfile = id), K),
     keyboard_set_keys: ({ profile, keys }) => {
@@ -168,6 +171,6 @@
   window.__TAURI__ = {
     core: { invoke: async (cmd, args) => (handlers[cmd] ? structuredClone(await handlers[cmd](structuredClone(args || {}))) : undefined) },
     event: { listen: async (name, fn) => ((listeners[name] ||= []).push(fn), () => {}) },
-    window: { getCurrentWindow: () => ({ minimize() {}, close() {}, toggleMaximize() {}, isMaximized: async () => false, isFullscreen: async () => false, setFullscreen() {}, onResized() {}, onCloseRequested() {} }) },
+    window: { getCurrentWindow: () => ({ minimize() {}, unminimize() {}, setFocus() {}, close() {}, toggleMaximize() {}, isMaximized: async () => false, isFullscreen: async () => false, setFullscreen() {}, onResized() {}, onCloseRequested() {} }) },
   };
 })();

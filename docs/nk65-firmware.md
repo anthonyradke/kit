@@ -47,11 +47,14 @@ the qmk CLI if it's installed or QMK's Docker image if not. The release workflow
   would be released as its new keycode and stick). On connect, the board's keymap replaces kit's copy of the profile it
   holds, so edits made in VIA are kept. A switch that was cut short is finished from kit's copy instead. Keys that
   switch profiles are spare F13-F24 codes kit catches on release, so they need kit running.
-- kit keeps a copy of the keymap and the raw macro buffer in `nk65-backup.json` next to its config. When the board
-  comes back on different firmware (another VIA protocol or kit firmware version), the Device page offers to put them
-  back. Keycodes from before protocol 12 are translated (`crates/via/src/keycodes.rs`), in every saved profile too; a key with
-  no equivalent keeps the new default. Bump `KIT_FIRMWARE_VERSION` for every firmware release, because a new build wipes the EEPROM and
-  the version is what tells kit to offer the restore.
+- kit keeps a copy of the keymap and raw macro buffer in `nk65-backup.json` next to its config. "Restart into flash
+  mode" waits for a complete, saved copy. If that fails, kit cancels the restart and keeps the previous backup.
+- When the VIA protocol or kit firmware version changes, the Keys and Device pages offer to restore the backup or
+  keep the current keys. After a restart into flash mode from kit, the same choice appears if the keys or macros
+  changed, even on the same firmware version. A normal reconnect still accepts edits made in VIA.
+- kit translates keycodes across the protocol 12 boundary in every saved profile (`crates/via/src/keycodes.rs`).
+  A key with no equivalent keeps the new default. Bump `KIT_FIRMWARE_VERSION` for every firmware release so kit
+  can detect the EEPROM reset even if the user entered flash mode from the keyboard.
 - QMK takes one color (hue and saturation) and a speed for every effect, and each effect uses them its own way, so
   kit translates: rainbow effects get full saturation, Alphas / mods gets its second color as a hue step in the speed
   value, and the Lighting page shows only the controls an effect uses. The catalog and a port of each effect's math

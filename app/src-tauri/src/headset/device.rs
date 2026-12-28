@@ -25,6 +25,8 @@ use super::config::HeadsetSettings;
 use super::state::Shared;
 
 pub enum Cmd {
+    /// Release the base station and sleep until setup enables it again.
+    Disable,
     /// Desired settings changed (also sent once at startup).
     Apply(HeadsetSettings),
     /// The base station pushed a change; from the event thread of the given
@@ -113,6 +115,14 @@ impl Worker {
 
     fn run(mut self) {
         loop {
+            if self.desired.is_none() {
+                if self.status != self.published {
+                    self.publish();
+                }
+                let Ok(cmd) = self.rx.recv() else { return };
+                self.handle(cmd);
+                continue;
+            }
             let now = Instant::now();
             if self.dev.is_none() && now >= self.next_open {
                 self.open();
@@ -135,6 +145,16 @@ impl Worker {
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
+            Cmd::Disable => {
+                self.connection.fetch_add(1, Ordering::Relaxed);
+                self.dev = None;
+                self.desired = None;
+                self.next_poll = None;
+                self.listening = false;
+                self.written = Written::default();
+                self.status = Status::default();
+                self.next_open = Instant::now();
+            }
             Cmd::Apply(settings) => {
                 self.desired = Some(settings);
                 self.apply();
@@ -156,10 +176,7 @@ impl Worker {
                 self.status.error = None;
                 let connection = self.connection.fetch_add(1, Ordering::Relaxed) + 1;
                 let listening = match arctis::Events::open() {
-                    Ok(events) => {
-                        self.spawn_events(events, connection);
-                        true
-                    }
+                    Ok(events) => self.spawn_events(events, connection),
                     Err(e) => {
                         log::warn!("headset: no event interface ({e}); asking for the status every {} s", FALLBACK_POLL.as_secs());
                         false
@@ -180,7 +197,7 @@ impl Worker {
 
     /// Read the base station's pushed events on a thread of their own and
     /// hand them to the worker, until another connection replaces this one.
-    fn spawn_events(&self, events: arctis::Events, connection: u64) {
+    fn spawn_events(&self, events: arctis::Events, connection: u64) -> bool {
         let tx = self.app.state::<Shared>().headset_tx.clone();
         let current = self.connection.clone();
         let spawned = std::thread::Builder::new().name("headset-events".into()).spawn(move || {
@@ -201,7 +218,9 @@ impl Worker {
         });
         if let Err(e) = spawned {
             log::error!("headset: can't start the event thread: {e}");
+            return false;
         }
+        true
     }
 
     /// Ask the base station for the status once. Without events it's asked again every

@@ -28,7 +28,7 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW, GetMessageW, GetParent,
-    GetWindowRect, IsWindow, LoadCursorW, PeekMessageW, PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowPos,
+    GetWindowRect, IsWindow, KillTimer, LoadCursorW, PeekMessageW, PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowPos,
     TranslateMessage, UpdateLayeredWindow, HWND_TOP, IDC_ARROW, MA_NOACTIVATE, MSG, PM_NOREMOVE, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, ULW_ALPHA, WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CHILD,
     WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -68,6 +68,21 @@ struct State {
     shown: Vec<Shown>,
 }
 
+impl State {
+    fn visible(&self) -> bool {
+        self.on && !self.shown.is_empty()
+    }
+
+    fn change(&mut self, on: bool, readings: &[Reading]) -> bool {
+        let was_visible = self.visible();
+        let next = shown(readings, &self.shown);
+        let changed = next != self.shown;
+        self.on = on;
+        self.shown = next;
+        was_visible != self.visible() || (changed && self.visible())
+    }
+}
+
 static STATE: Mutex<State> = Mutex::new(State { on: false, shown: Vec::new() });
 static THREAD: OnceLock<u32> = OnceLock::new();
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -91,16 +106,10 @@ fn shown(readings: &[Reading], before: &[Shown]) -> Vec<Shown> {
 /// Show these readings on the taskbar (`on` false hides the widget). Cheap
 /// when nothing changed, so every status refresh can call it.
 pub fn update(app: &AppHandle, on: bool, readings: &[Reading]) {
-    {
-        let mut s = STATE.lock().unwrap();
-        let next = shown(readings, &s.shown);
-        if s.on == on && s.shown == next && THREAD.get().is_some() {
-            return;
-        }
-        s.on = on;
-        s.shown = next;
+    if !STATE.lock().unwrap().change(on, readings) {
+        return;
     }
-    let _ = APP.set(app.clone());
+    APP.get_or_init(|| app.clone());
     let thread = *THREAD.get_or_init(spawn);
     if thread != 0 {
         unsafe { PostThreadMessageW(thread, WM_REDRAW, 0, 0) };
@@ -141,12 +150,25 @@ unsafe fn run() {
         log::error!("taskbar: can't register the widget's window class");
         return;
     }
-    // A thread timer: WM_TIMER arrives with no window.
-    SetTimer(std::ptr::null_mut(), 0, FOLLOW_MS, None);
+    // Explorer can restart while a reading is visible. With the widget off
+    // or no readings yet, block on messages until the next real change.
+    let mut timer = 0;
     let mut widget = Widget { hwnd: std::ptr::null_mut(), drawn: None };
     let mut msg: MSG = std::mem::zeroed();
     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
         if msg.hwnd.is_null() && (msg.message == WM_REDRAW || msg.message == WM_TIMER) {
+            let visible = STATE.lock().unwrap().visible();
+            if !visible {
+                if timer != 0 {
+                    KillTimer(std::ptr::null_mut(), timer);
+                    timer = 0;
+                }
+                widget.hide();
+                continue;
+            }
+            if timer == 0 {
+                timer = SetTimer(std::ptr::null_mut(), 0, FOLLOW_MS, None);
+            }
             widget.refresh(class.as_ptr());
             continue;
         }
@@ -451,6 +473,24 @@ unsafe fn draw(hwnd: HWND, shown: &[Shown], dpi: u32, light: bool, height: i32) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hidden_changes_only_update_the_last_reading() {
+        let mut state = State::default();
+        let mut mouse = Reading { kind: Kind::Mouse, battery: None, charging: false, away: false };
+        assert!(!state.change(true, &[mouse]));
+        mouse.battery = Some(60);
+        assert!(!state.change(false, &[mouse]));
+        mouse.battery = Some(59);
+        assert!(!state.change(false, &[mouse]));
+        mouse.battery = None;
+        assert!(state.change(true, &[mouse]));
+        assert_eq!(state.shown[0].percent, 59);
+        assert!(state.shown[0].away);
+        assert!(!state.change(true, &[mouse]));
+        assert!(state.change(true, &[]));
+        assert!(!state.visible());
+    }
+
     use super::*;
 
     fn reading(kind: Kind, battery: Option<u8>, away: bool) -> Reading {

@@ -140,6 +140,8 @@
   box-shadow: 0 16px 54px var(--shadow);
 }
 #picker[open] { display: flex; flex-direction: column; animation: enter .14s var(--ease); }
+/* Match the top of the full 86vh dialog as the results shrink. */
+#picker[data-mode=quick], #picker[data-mode=loadouts] { margin-block: 7vh auto; }
 #picker::backdrop { background: rgb(0 0 0 / .57); }
 #picker header, #picker footer, .quick-row, .quick-row [role=option] { display: flex; align-items: center; gap: 12px; }
 #picker header { justify-content: space-between; }
@@ -147,17 +149,21 @@
 #picker > .field { flex: none; margin: 14px 0; padding: 0 12px; height: 40px; font-size: 15px; }
 #picker footer { flex: none; border-top: 1px solid var(--rule-2); padding: 14px 0; margin-top: 10px; color: var(--ink-3); font-size: 12px; }
 #picker footer .tbtn { margin-left: auto; }
-#quick-results { overflow-y: auto; margin: 0 -8px; }
+#quick-count { margin-right: auto; color: var(--ink-3); font-size: 12px; }
+#quick-results { overflow-y: auto; overflow-anchor: none; margin: 0 -8px; }
+#quick-rows { position: relative; overflow: clip; }
 #quick-results .hint { padding: 12px; }
-.quick-row { border-radius: 3px; gap: 4px; }
-.quick-row [role=option] { flex: 1; padding: 10px; text-align: left; min-width: 0; color: var(--ink); font-size: 14px; }
+.quick-row { position: absolute; left: 0; right: 0; height: var(--row-height); border-radius: 3px; gap: 4px; }
+.quick-row [role=option] { flex: 1; height: 100%; padding: 0 10px; border-radius: 3px; text-align: left; min-width: 0; color: var(--ink); font-size: 14px; }
 .quick-row [role=option]:disabled { opacity: .78; }
+.quick-row .tbtn:focus-visible { outline-offset: -2px; }
 .quick-row svg { flex: none; color: var(--ink-2); }
-.quick-row:has([aria-selected=true]) { background: var(--raise-2); box-shadow: inset 2px 0 var(--ink); }
 .quick-row:hover { background: var(--rule); }
+.quick-row [aria-selected=true] { color: var(--ground); background: var(--ink); }
+.quick-row [aria-selected=true] :is(svg, small, .quick-label) { color: inherit; }
 .quick-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .quick-name small { display: block; overflow: hidden; text-overflow: ellipsis; font-size: 12px; color: var(--ink-3); }
-.quick-label { color: var(--ink-2); font-size: 12px; }
+.quick-label { flex: none; color: var(--ink-2); font-size: 12px; }
 .loadout-field { display: grid; align-items: center; grid-template-columns: 150px 1fr; padding: 8px 0; }
 .loadout-field select { min-width: 0; }
 #picker[data-mode=editor] footer { justify-content: flex-end; }

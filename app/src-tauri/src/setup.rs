@@ -25,6 +25,30 @@ pub struct AppConfig {
     pub loadouts: Vec<Loadout>,
 }
 
+/// The workers only need the selected devices. Don't clone every saved
+/// loadout just to check a battery level or handle a reconnect.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Devices {
+    pub mouse: bool,
+    pub keyboard: Option<Model>,
+    pub headset: bool,
+    pub taskbar: bool,
+}
+
+impl AppConfig {
+    fn devices(&self) -> Devices {
+        if !self.setup_done {
+            return Devices::default();
+        }
+        Devices {
+            mouse: self.mouse.is_some(),
+            keyboard: self.keyboard.as_ref().map(|k| k.model),
+            headset: self.headset.is_some(),
+            taskbar: !self.hide_taskbar_battery,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Product {
@@ -99,6 +123,9 @@ fn normalized(mut c: AppConfig) -> AppConfig {
             ids.insert(loadout.id.clone());
         }
         loadout.name.retain(|c| !c.is_control());
+        if loadout.hotkey.as_ref().is_some_and(|h| h.trim().is_empty()) {
+            loadout.hotkey = None;
+        }
         if loadout.name.trim().is_empty() {
             loadout.name = "Untitled".into();
         }
@@ -110,8 +137,16 @@ pub fn get(app: &AppHandle) -> AppConfig {
     app.state::<Shared>().config.lock().unwrap().clone()
 }
 
+pub fn has_loadout_hotkeys(app: &AppHandle) -> bool {
+    app.state::<Shared>().config.lock().unwrap().loadouts.iter().any(|item| item.hotkey.is_some())
+}
+
 pub fn keyboard_model(app: &AppHandle) -> Option<Model> {
-    app.state::<Shared>().config.lock().unwrap().keyboard.as_ref().map(|k| k.model)
+    devices(app).keyboard
+}
+
+pub fn devices(app: &AppHandle) -> Devices {
+    app.state::<Shared>().config.lock().unwrap().devices()
 }
 
 #[tauri::command]
@@ -122,16 +157,36 @@ pub fn app_config(app: AppHandle) -> AppConfig {
 #[tauri::command]
 pub fn app_save(app: AppHandle, config: AppConfig) -> Result<AppConfig, String> {
     let config = normalized(config);
+    // Only a loadout needs to persist untouched, randomly generated defaults.
+    // Never hold an app settings lock while acquiring a device lock.
+    if config.loadouts.iter().any(|item| item.mouse.is_some()) {
+        let mouse = app.state::<mouse::state::Shared>();
+        crate::store::save_if_missing(&mouse.config_path, &mouse.core.lock().unwrap().config)
+            .map_err(|e| format!("Mouse settings: {e}"))?;
+    }
+    if config.loadouts.iter().any(|item| item.keys.is_some() || item.lighting.is_some()) {
+        let keyboard = app.state::<keyboard::state::Shared>();
+        crate::store::save_if_missing(&keyboard.config_path, &*keyboard.core.lock().unwrap())
+            .map_err(|e| format!("Keyboard settings: {e}"))?;
+    }
     let old = {
         let shared = app.state::<Shared>();
         let mut current = shared.config.lock().unwrap();
         crate::store::save(&shared.path, &config).map_err(|e| e.to_string())?;
         std::mem::replace(&mut *current, config.clone())
     };
-    let model = config.keyboard.as_ref().map(|k| k.model);
-    if old.keyboard.as_ref().map(|k| k.model) != model {
-        keyboard::state::set_model(&app, model);
+    let before = old.devices();
+    let after = config.devices();
+    if before.mouse != after.mouse {
+        mouse::state::selection_changed(&app);
     }
+    if before.headset != after.headset {
+        headset::state::apply(&app);
+    }
+    if before.keyboard != after.keyboard {
+        keyboard::state::set_model(&app, after.keyboard);
+    }
+    mouse::hotkeys::register(&app);
     tray::refresh(&app);
     Ok(config)
 }
@@ -151,15 +206,20 @@ pub struct Detected {
 pub fn detect_devices(app: AppHandle) -> Detected {
     let m = app.state::<mouse::state::Shared>().status.lock().unwrap().clone();
     let h = app.state::<headset::state::Shared>().headset.lock().unwrap().clone();
-    let k = app.state::<keyboard::state::Shared>().status.lock().unwrap().clone();
+    let keyboard_present = app.state::<keyboard::state::Shared>().status.lock().unwrap().present;
     let keyboard = if via::find().is_some() {
         Some(Model::Nk65)
-    } else if k.present && keyboard::state::model(&app) == Some(Model::ProXTkl) {
+    } else if keyboard_present && keyboard::state::model(&app) == Some(Model::ProXTkl) {
         Some(Model::ProXTkl)
     } else {
         hidpp::Device::open(hidpp::Kind::Keyboard).ok().map(|_| Model::ProXTkl)
     };
-    Detected { mouse: m.present, headset: h.present, keyboard }
+    // A disabled worker sleeps without a HID handle. Probe on demand in setup
+    // without applying a profile or changing the Windows audio defaults.
+    let enabled = devices(&app);
+    let headset = h.present || (!enabled.headset && arctis::Headset::open().is_ok());
+    let mouse = m.present || (!enabled.mouse && hidpp::Device::open(hidpp::Kind::Mouse).is_ok());
+    Detected { mouse, headset, keyboard }
 }
 
 /// Vendor apps that fight kit for the devices, if any are running.
@@ -204,4 +264,21 @@ pub fn processes() -> Vec<(u32, String)> {
         CloseHandle(snap);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workers_follow_only_the_completed_device_selection() {
+        let mut config = AppConfig { mouse: Some(Product::default()), ..Default::default() };
+        assert_eq!(config.devices(), Devices::default());
+        config.setup_done = true;
+        assert_eq!(config.devices(), Devices { mouse: true, taskbar: true, ..Default::default() });
+        config.hide_taskbar_battery = true;
+        config.mouse = None;
+        config.headset = Some(Product::default());
+        assert_eq!(config.devices(), Devices { headset: true, ..Default::default() });
+    }
 }

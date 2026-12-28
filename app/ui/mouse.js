@@ -24,9 +24,10 @@ const SIDE_NAMES = { back: "Back", forward: "Forward" };
 
 let M = null; // backend state: { config, dpiStage, device, hotkeyErrors, configPath }
 const mv = { profileId: null, macroId: null, side: "back" };
-let hotkeyCapture = null; // "profile" | "next" | "kprofile" | "knext" while listening for a hotkey
+let hotkeyCapture = null; // profile, next, kprofile, knext or loadout
 let keyCapture = null; // { kind: "back" | "forward" | "step" } while the backend captures keys
 let recording = null; // { start, timer, macroId }
+let pendingTest = null;
 
 const mcfg = () => M.config;
 const profile = () => mcfg().profiles.find((p) => p.id === mv.profileId) || mcfg().profiles[0];
@@ -300,32 +301,143 @@ function assignment(p, side) {
 
 // ---------- macros page ----------
 
-const macroHistory = editHistory();
+// Individual steps are immutable. Undo can keep just a copy of their order.
+const macroHistory = editHistory((steps) => steps.slice());
 let bulkDelay = 50;
-const actionCount = (steps) => steps.filter((s) => s.type !== "delay").length;
+const actionCount = (steps) => steps.reduce((n, s) => n + (s.type !== "delay"), 0);
 const actionLabel = (n) => `${n} action${n === 1 ? "" : "s"}`;
 const macroTime = (ms) => ms < 1000 ? `${ms} ms` : `${+(ms / 1000).toFixed(3)} s`;
 
+// A recording can contain thousands of steps. Keep a few extra rows above and
+// below the viewport so arrow keys, Tab and small scrolls retain their targets.
+const STEP_HEIGHT = 40;
+const MACRO_HEIGHT = 66;
+const ROW_BUFFER = 4;
+let stepTimes = [];
+
+function indexSteps(steps) {
+  if (stepTimes.length !== steps.length + 1) stepTimes = new Float64Array(steps.length + 1);
+  for (let i = 0; i < steps.length; i++) {
+    stepTimes[i + 1] = stepTimes[i] + (steps[i].type === "delay" ? steps[i].ms : 0);
+  }
+  return stepTimes[steps.length];
+}
+
+function rowRange(count, box, height, reveal = -1) {
+  // Before the list is mounted, allow for the title bar and the controls
+  // above each list. The extra rows cover small differences between themes.
+  const viewport = box?.clientHeight || Math.max(132, window.innerHeight - (height === STEP_HEIGHT ? 320 : 100));
+  const visible = Math.ceil(viewport / height) + 1;
+  let top = Math.floor((box?.scrollTop || 0) / height);
+  if (reveal >= 0) top = clamp(top, reveal - visible + 1, reveal);
+  top = clamp(top, 0, Math.max(0, count - visible));
+  return [Math.max(0, top - ROW_BUFFER), Math.min(count, top + visible + ROW_BUFFER)];
+}
+
+function stepRows(steps, start, end) {
+  let rows = "";
+  for (let i = start; i < end; i++) rows += stepHtml(steps[i], i, stepTimes[i], i === steps.length - 1);
+  return rows;
+}
+
+function stepList(m) {
+  if (!m.steps.length) return '<div class="empty"><b>No steps yet</b>Record keys and clicks or add a key to begin.</div>';
+  const box = $(".meditor")?.dataset.key === m.id ? $(".steps") : null;
+  const [first, end] = rowRange(m.steps.length, box, STEP_HEIGHT);
+  return `<div class="step-list" style="height:${m.steps.length * STEP_HEIGHT}px;--step-height:${STEP_HEIGHT}px">${stepRows(m.steps, first, end)}</div>`;
+}
+
+function scrollRows(list, items, height, rows) {
+  if (!list.firstElementChild) return;
+  const [first, end] = rowRange(items.length, list.parentElement, height);
+  const start = Number(list.firstElementChild.dataset.key);
+  const stop = start + list.childElementCount;
+  if (first === start && end === stop) return;
+  // Keep overlapping DOM rows intact, especially any focused delay input.
+  while (list.firstElementChild && +list.firstElementChild.dataset.key < first) list.firstElementChild.remove();
+  while (list.lastElementChild && +list.lastElementChild.dataset.key >= end) list.lastElementChild.remove();
+  if (first < start) list.insertAdjacentHTML("afterbegin", rows(items, first, Math.min(start, end)));
+  if (end > stop) list.insertAdjacentHTML("beforeend", rows(items, Math.max(stop, first), end));
+}
+
+function scrollSteps() {
+  const list = $(".step-list");
+  if (list) scrollRows(list, currentMacro().steps, STEP_HEIGHT, stepRows);
+}
+
+function scrollMacros() {
+  const list = $(".macro-list");
+  if (list) scrollRows(list, mcfg().macros, MACRO_HEIGHT, macroRows);
+}
+
+document.addEventListener("scroll", (e) => {
+  if (e.target.classList?.contains("steps")) scrollSteps();
+  if (e.target.classList?.contains("macro-scroll")) scrollMacros();
+}, true);
+window.addEventListener("resize", scrollSteps);
+window.addEventListener("resize", scrollMacros);
+
+function showStep(i, focus = false) {
+  const box = $(".steps");
+  if (!box || i < 0 || i >= currentMacro().steps.length) return;
+  const top = i * STEP_HEIGHT;
+  if (focus || top < box.scrollTop || top + STEP_HEIGHT > box.scrollTop + box.clientHeight) {
+    box.scrollTop = top - (box.clientHeight - STEP_HEIGHT) / 2;
+    scrollSteps();
+  }
+  if (focus) box.querySelector(`[data-key="${i}"]`)?.focus({ preventScroll: true });
+}
+
+function jumpToStep() {
+  const field = $("#step-jump");
+  if (!field?.value) return;
+  const n = clampInt(field.value, 1, currentMacro().steps.length);
+  field.value = n;
+  showStep(n - 1, true);
+}
+
+function macroRows(macros, first, end) {
+  const locked = recording || keyCapture || pendingTest ? "disabled" : "";
+  let html = "";
+  for (let i = first; i < end; i++) {
+    const m = macros[i];
+    html += `<button class="mrow ${m.id === mv.macroId ? "sel" : ""}" data-act="macro-open" data-id="${esc(m.id)}" data-key="${i}"
+      style="top:${i * MACRO_HEIGHT}px" aria-pressed="${m.id === mv.macroId}" ${locked}>
+      <span class="mname">${esc(m.name || "Untitled")}</span>
+      <span class="mmeta">${actionLabel(actionCount(m.steps))} · ${modeLabel(m.mode)}</span>
+    </button>`;
+  }
+  return html;
+}
+
+// A search or a new macro can select an item far outside the current list.
+// Reveal it once, then let the user scroll independently of the editor.
+const shownMacro = new WeakMap();
+function revealMacro() {
+  const box = $(".macro-scroll");
+  if (!box || shownMacro.get(box) === mv.macroId) return;
+  const firstOpen = !shownMacro.has(box);
+  shownMacro.set(box, mv.macroId);
+  const selected = box.querySelector(".mrow.sel");
+  if (selected && !(firstOpen && selected.dataset.key === "0")) selected.scrollIntoView({ block: "nearest" });
+}
+
 function macrosPage() {
   const macros = mcfg().macros;
-  if (!currentMacro()) mv.macroId = macros[0]?.id ?? null;
-  const locked = recording || keyCapture ? "disabled" : "";
-  const list = macros
-    .map(
-      (m) => `<button class="mrow ${m.id === mv.macroId ? "sel" : ""}" data-act="macro-open" data-id="${esc(m.id)}" aria-pressed="${m.id === mv.macroId}" ${locked}>
-        <span class="mname">${esc(m.name || "Untitled")}</span>
-        <span class="mmeta">${actionLabel(actionCount(m.steps))} · ${modeLabel(m.mode)}</span>
-      </button>`,
-    )
-    .join("");
-  const m = currentMacro();
+  const index = Math.max(0, macros.findIndex(m => m.id === mv.macroId));
+  const m = macros[index];
+  mv.macroId = m?.id ?? null;
+  const locked = recording || keyCapture || pendingTest ? "disabled" : "";
+  const box = $(".macro-scroll");
+  const reveal = !m || shownMacro.get(box) === mv.macroId ? -1 : index;
+  const [first, end] = rowRange(macros.length, box, MACRO_HEIGHT, reveal);
   const editor = m
     ? macroEditor(m)
     : `<div class="empty"><b>No macros yet</b>Record keys and clicks once, then bind the macro to a side button or a keyboard key.<br><button class="btn" data-act="macro-new">${icons.plus}New macro</button></div>`;
   return `<div class="page mpage" data-key="macros">
     <aside class="mlist">
       <div class="list-head"><span class="sec-title">Macros<small>${macros.length}</small></span><button class="tbtn" data-act="macro-new" ${locked}>${icons.plus}New</button></div>
-      ${list}
+      <div class="macro-scroll"><div class="macro-list" style="height:${macros.length * MACRO_HEIGHT}px;--macro-height:${MACRO_HEIGHT}px">${macroRows(macros, first, end)}</div></div>
     </aside>
     <section class="meditor" data-key="${esc(m?.id)}">${editor}</section>
   </div>`;
@@ -340,7 +452,7 @@ function macroEditor(m) {
     }
   }
   usedBy.push(...keyboardMacroUses(m.id));
-  const locked = recording || keyCapture ? "disabled" : "";
+  const locked = recording || keyCapture || pendingTest ? "disabled" : "";
   const recBar = recording
     ? `<div class="rec-bar"><span class="rec-dot"></span><span class="rec-time" id="rec-time">${recordingTime()}</span>
         <span class="grow">Recording keys and clicks. Clicks in kit are ignored.</span>
@@ -350,12 +462,7 @@ function macroEditor(m) {
   const addKeyListening = keyCapture && keyCapture.kind === "step";
   const hint = m.mode === "once" ? "Plays on each press" : m.mode === "whileHeld" ? "Loops until you release" : "Press again to stop looping";
   const actions = actionCount(m.steps);
-  let elapsed = 0;
-  const steps = m.steps.map((s, i) => {
-    const row = stepHtml(s, i, elapsed, i === m.steps.length - 1);
-    if (s.type === "delay") elapsed += s.ms;
-    return row;
-  }).join("");
+  const elapsed = indexSteps(m.steps);
 
   const playback = {
     span: 2,
@@ -369,7 +476,8 @@ function macroEditor(m) {
   return `<div class="canvas-head">
       <input class="pname" value="${esc(m.name)}" data-field="macro-name" spellcheck="false" aria-label="Macro name" placeholder="Untitled" ${locked} />
       <div class="pactions">
-        <button class="btn" data-act="macro-test" ${actions ? locked : "disabled"} title="Plays after 2 seconds so you can switch windows">${icons.play}Test</button>
+        ${pendingTest ? `<button class="btn" data-act="macro-test">${icons.stop}Cancel test</button>` :
+          `<button class="btn" data-act="macro-test" ${actions ? locked : "disabled"} title="Plays after 2 seconds so you can switch windows">${icons.play}Test</button>`}
         <button class="tbtn" data-act="macro-duplicate" ${locked}>${icons.copy}Duplicate</button>
         <button class="tbtn ${deleting ? "confirm" : "danger"}" data-act="macro-delete" ${locked}>${icons.trash}${deleting ? "Confirm delete" : "Delete"}</button>
       </div>
@@ -384,7 +492,7 @@ function macroEditor(m) {
 
     <div class="steps-head">
       <span class="sec-title">Steps<small>${actionLabel(actions)}</small></span>
-      ${recording ? "" : `<div class="tools">
+      ${recording || pendingTest ? "" : `<div class="tools">
         ${addKeyListening ? "" : macroHistory.buttons(m.id, "macro")}
         <span class="sep"></span>
         <button class="tbtn rec" data-act="rec-start" ${locked}><span class="rdot"></span>${m.steps.length ? "Re-record" : "Record"}</button>
@@ -396,8 +504,13 @@ function macroEditor(m) {
       <label class="inline">Delay between actions <input class="field num" type="number" min="0" max="${MAX_DELAY}" value="${bulkDelay}" id="all-delays" data-field="bulk-delay" ${locked} /> ms</label>
       <button class="tbtn" data-act="delays-set" ${actions > 1 ? locked : "disabled"}>Apply to all</button>
       <button class="tbtn" data-act="delays-clear" ${m.steps.length > actions ? locked : "disabled"}>Remove delays</button>
+      ${m.steps.length > 20 ? `<span class="inline jump">
+        <label for="step-jump">Step</label>
+        <input class="field num" id="step-jump" type="number" min="1" max="${m.steps.length}" placeholder="${m.steps.length}" aria-label="Go to step" title="Go to step (Ctrl+G)" ${locked} />
+        <button class="tbtn" data-act="step-jump" ${locked}>Go</button>
+      </span>` : ""}
     </div>`}
-    <fieldset class="steps" aria-label="Macro steps" ${locked}>${steps || `<div class="empty"><b>No steps yet</b>Record keys and clicks or add a key to begin.</div>`}</fieldset>`;
+    <fieldset class="steps" aria-label="Macro steps" ${locked}>${stepList(m)}</fieldset>`;
 }
 
 function stepHtml(s, i, elapsed, last) {
@@ -410,7 +523,7 @@ function stepHtml(s, i, elapsed, last) {
   } else {
     body = `${arrow(s.down)}${icons.mouse}<span>${MOUSE_NAMES[s.button]}</span><span class="muted">${s.down ? "press" : "release"}</span>`;
   }
-  return `<div class="step ${s.type}">
+  return `<div class="step ${s.type}" role="group" tabindex="-1" data-key="${i}" style="top:${i * STEP_HEIGHT}px" aria-label="Step ${i + 1}">
     <span class="step-idx">${i + 1}</span>
     <span class="step-time" title="Elapsed delay before this step">${macroTime(elapsed)}</span>
     <span class="step-kind">${body}</span>
@@ -471,7 +584,7 @@ async function activateProfile(id) {
 async function captureKeys(kind) {
   // Remember what the keys are for: the user may switch tabs while capturing.
   const targetId = kind === "step" ? mv.macroId : profile().id;
-  await captureCombo(kind, (keys) => {
+  const captured = await captureCombo(kind, (keys) => {
     if (kind === "step") {
       const m = mcfg().macros.find((x) => x.id === targetId);
       if (m) {
@@ -485,23 +598,37 @@ async function captureKeys(kind) {
     }
     mouseSaver.save(0);
   });
+  if (captured && kind === "step" && currentMacro()?.id === targetId) showStep(currentMacro().steps.length - 1);
 }
 
 // Let the backend capture one key combination (it also sees keys typed into
 // this window), then hand the keys to `onKeys`. Clicking again cancels.
 async function captureCombo(kind, onKeys) {
-  if (keyCapture) {
-    await invoke("cancel_capture");
-    return;
+  if (keyCapture) return cancelCombo();
+  const session = { kind };
+  keyCapture = session;
+  render();
+  try {
+    await invoke("pause_hotkeys");
+    if (session.cancelled) return;
+    session.listening = true;
+    const keys = await invoke("capture_keys");
+    if (session.cancelled || !keys?.length) return;
+    onKeys(keys);
+    return true;
+  } catch (err) {
+    if (!session.cancelled) toast(`Couldn't capture keys. ${err}`);
+  } finally {
+    keyCapture = null;
+    if (!hotkeyCapture && !kv.listening) invoke("resume_hotkeys").catch(err => toast(String(err)));
+    render();
   }
-  keyCapture = { kind };
-  render();
-  await invoke("pause_hotkeys");
-  const keys = await invoke("capture_keys");
-  invoke("resume_hotkeys");
-  keyCapture = null;
-  if (keys && keys.length) onKeys(keys);
-  render();
+}
+
+function cancelCombo() {
+  if (!keyCapture || keyCapture.cancelled) return;
+  keyCapture.cancelled = true;
+  if (keyCapture.listening) invoke("cancel_capture").catch(err => toast(String(err)));
 }
 
 const recordingTime = () => `${((performance.now() - recording.start) / 1000).toFixed(1)}s`;
@@ -530,6 +657,39 @@ function stopRecording(discard = false) {
   session.stopping = finishRecording(session, discard);
   render();
   return session.stopping;
+}
+
+function cancelMacroTest() {
+  if (!pendingTest) return;
+  clearTimeout(pendingTest.timer);
+  pendingTest = null;
+  toast("Test cancelled");
+  render();
+}
+
+async function testMacro(el) {
+  if (pendingTest) return cancelMacroTest();
+  // Blur before playback so an injected Space or Enter can't click Test.
+  el.blur();
+  const session = { id: currentMacro().id };
+  pendingTest = session;
+  render();
+  const saved = await mouseSaver.flush();
+  if (pendingTest !== session) return;
+  if (!saved) {
+    pendingTest = null;
+    render();
+    return;
+  }
+  toast("Playing in 2 seconds…", 2000);
+  session.timer = setTimeout(() => {
+    if (pendingTest !== session) return;
+    pendingTest = null;
+    if (currentMacro()?.id === session.id) {
+      invoke("test_macro", { id: session.id }).catch(err => toast(String(err)));
+    }
+    render();
+  }, 2000);
 }
 
 async function finishRecording(session, discard) {
@@ -579,9 +739,25 @@ function moveStep(i, dir) {
   [steps[i], steps[j]] = [steps[j], steps[i]];
   mouseSaver.save(0);
   render();
+  showStep(j);
 }
 
 function setHotkey(target, value) {
+  if (target === "loadout") {
+    loadoutShortcut = value;
+    setHotkeyCapture(null);
+    drawLoadoutShortcut();
+    const owner = shortcutConflict(value);
+    $("#loadout-error").textContent = owner ? "That shortcut is already used by " + owner + "." : "";
+    return;
+  }
+  const owner = shortcutConflict(value, target);
+  if (owner) {
+    setHotkeyCapture(null);
+    render();
+    toast("That shortcut is already used by " + owner + ".");
+    return;
+  }
   if (target === "kprofile" || target === "knext") {
     if (target === "knext") kcfg().nextProfileHotkey = value;
     else keyProfile().hotkey = value;
@@ -602,6 +778,7 @@ function setHotkeyCapture(target) {
   hotkeyCapture = target;
   if (!was && target) invoke("pause_hotkeys");
   else if (was && !target) invoke("resume_hotkeys");
+  if (was === "loadout" || target === "loadout") drawLoadoutShortcut();
 }
 
 Object.assign(handlers, {
@@ -713,7 +890,6 @@ Object.assign(handlers, {
     mouseSaver.save(0);
     render();
     focusTitle();
-    $(".mrow.sel")?.scrollIntoView({ block: "nearest" });
   },
   "macro-undo"() {
     restoreSteps(false);
@@ -739,14 +915,7 @@ Object.assign(handlers, {
     mouseSaver.save(0);
     render();
   },
-  "macro-test"(el) {
-    // Drop focus so a Space/Enter inside the macro can't re-click this button.
-    el.blur();
-    // Delay so the user can focus the window the macro should type into.
-    const id = currentMacro().id;
-    toast("Playing in 2 seconds…");
-    setTimeout(() => invoke("test_macro", { id }), 2000);
-  },
+  "macro-test": testMacro,
   "rec-start"() {
     startRecording();
   },
@@ -759,13 +928,14 @@ Object.assign(handlers, {
   "step-add-key"() {
     captureKeys("step");
   },
+  "step-jump": jumpToStep,
   "step-add-delay"() {
     const m = currentMacro();
     macroHistory.before(m.id, m.steps);
     m.steps.push({ type: "delay", ms: bulkDelay });
     mouseSaver.save(0);
     render();
-    $(".step:last-child")?.scrollIntoView({ block: "nearest" });
+    showStep(m.steps.length - 1);
   },
   "step-up"(el) {
     moveStep(Number(el.dataset.i), -1);
@@ -807,13 +977,24 @@ Object.assign(inputFields, {
   },
   "step-ms"(el) {
     const m = currentMacro();
-    const step = m.steps[Number(el.dataset.i)];
+    const i = Number(el.dataset.i);
+    const step = m.steps[i];
     const ms = clampInt(el.value, 0, MAX_DELAY);
     if (ms === step.ms) return;
-    macroHistory.before(m.id, m.steps, `delay-${el.dataset.i}`);
-    step.ms = ms;
+    macroHistory.before(m.id, m.steps, `delay-${i}`);
+    m.steps[i] = { type: "delay", ms };
     mouseSaver.save();
-    render();
+    // A wait changes only later timestamps and the total. Keep the input
+    // untouched while typing, including temporary empty or partial numbers.
+    const delta = ms - step.ms;
+    for (let j = i + 1; j < stepTimes.length; j++) stepTimes[j] += delta;
+    $('.meditor [data-cell="len"] .val').textContent = macroTime(stepTimes[m.steps.length]);
+    for (const row of $(".step-list").children) {
+      const j = Number(row.dataset.key);
+      if (j > i) row.querySelector(".step-time").textContent = macroTime(stepTimes[j]);
+    }
+    $('[data-act="macro-undo"]').disabled = false;
+    $('[data-act="macro-redo"]').disabled = true;
   },
   "bulk-delay"(el) {
     bulkDelay = clampInt(el.value, 0, MAX_DELAY);
@@ -861,7 +1042,7 @@ Object.assign(changeFields, {
 // Windows doesn't run the global keyboard hook for keys typed into our own
 // window, so forward them to the recorder ourselves while it is listening.
 function forwardKey(e, down) {
-  if (!keyCapture && !recording) return false;
+  if ((!keyCapture || keyCapture.cancelled) && !recording) return false;
   e.preventDefault();
   if (!e.repeat) invoke("ui_key", { code: e.code, down });
   return true;
@@ -889,7 +1070,9 @@ function captureHotkey(e) {
   if (!code) return true;
   // A bare key would be taken from every app: typing it would switch profiles.
   if (!mods.length && !/^F\d+$/.test(code)) {
-    toast("Add Ctrl, Alt, Shift or Win (F-keys work on their own)");
+    const hint = "Add Ctrl, Alt, Shift or Win. F-keys work on their own.";
+    if (hotkeyCapture === "loadout") $("#loadout-error").textContent = hint;
+    else toast(hint);
     return true;
   }
   setHotkey(hotkeyCapture, [...mods, code].join("+"));
@@ -899,8 +1082,9 @@ function captureHotkey(e) {
 // Leaving the mouse pages ends a shortcut or key capture, and a recording
 // (keeping what it has): side buttons and bound keys stay off while one runs.
 function leaveMouse() {
+  cancelMacroTest();
   setHotkeyCapture(null);
-  if (keyCapture) invoke("cancel_capture");
+  cancelCombo();
   if (recording) stopRecording();
 }
 

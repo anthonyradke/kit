@@ -35,12 +35,15 @@ Mouse
 - Unlimited profiles, each with DPI stages, polling rate and side-button bindings.
 - Profiles switch from the tray, a global shortcut or a side button.
 - Macros recorded with their timing, editable step by step, played once, while held or as a toggle.
+- In recordings longer than 20 steps, press Ctrl+G, enter a step number and press Enter to jump to it.
+- Cancel a test during its countdown or use **Stop all macros** in the tray to stop playback through kit.
 - Side buttons bind to a key combination, a macro, a DPI shift, DPI cycling, a profile switch or nothing.
 
 Keyboard
 - NK65 key profiles: full keymaps including the Fn layer. The active one is written to the keyboard, so it works
   on any computer.
 - NK65 lighting: effects, colors, brightness and speed with a live preview, saved as presets.
+- Pause an animated preview while the keyboard keeps playing the effect.
 - An optional NK65 firmware (QMK with VIA) adds eight per-key effects that run on the keyboard. kit keeps the
   keymap and macros across a flash. See [docs/nk65-firmware.md](docs/nk65-firmware.md).
 - Seven whole-board effects that kit plays on any firmware, including ones that react to typing and to music.
@@ -60,8 +63,9 @@ Headset
 - The headset is restored as the default playback and recording device whenever it reconnects.
 
 App
-- Switch profiles and presets on Home. Save a loadout to recall several choices together from Home or the tray.
-- Press Ctrl+K to find a page, switch profiles or open a macro for editing.
+- Switch profiles and presets on Home. Recall a saved loadout from Home, the tray or a global shortcut.
+- Press Ctrl+K to find a page, select a profile or preset, change DPI or open a macro for editing.
+  Try `800dpi` to use that stage on the active profile without changing its default.
 - Compare two EQ curves and undo edits to sound, lighting and macro steps.
 - The headset's and mouse's battery on the taskbar next to the clock (🎧 53% 🖱 93%), red at 15% or less, with a
   bolt while charging.
