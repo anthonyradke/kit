@@ -14,7 +14,7 @@
 //! - `headset-probe analyze <dir>`: analyze an earlier capture again
 //! - `headset-probe fold <dir>` / `fold-analyze <dir>`: how Sonar's Game device folds 7.1 down to stereo (see `fold`)
 //! - `headset-probe read`: the 2.4 GHz and Bluetooth EQ slots and settings, read only
-//! - `headset-probe kit-dll <kit_apo.dll> <dir> [curve.txt]`: run kit's EQ APO offline, compare with Sonar (see `dll`)
+//! - `headset-probe kit-dll <kit_apo.dll> [dir [curve.txt]]`: check the DLL offline, or measure it in `dir`
 //! - `headset-probe ab <music> <curve.txt> [preamp dB]`: blind ABX of Sonar against kit (see `ab`)
 
 mod ab;
@@ -36,9 +36,9 @@ use hidapi::HidApi;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let api = HidApi::new()?;
     match args.first().map(String::as_str) {
         Some("list") => {
+            let api = HidApi::new()?;
             for d in api.device_list().filter(|d| d.vendor_id() == arctis::STEELSERIES_VID) {
                 println!(
                     "pid {:04X} if {} page {:04X} usage {:04X} {:?}",
@@ -132,6 +132,7 @@ fn main() -> Result<()> {
             let st = h.settings()?;
             println!("mic volume {}, sidetone {}, volume limiter {}", st.mic_volume, st.sidetone, st.volume_limiter);
         }
+        Some("kit-dll") if args.len() == 2 => dll::check(Path::new(&args[1]))?,
         Some("kit-dll") if args.len() == 3 || args.len() == 4 => {
             dll::run_cmd(Path::new(&args[1]), Path::new(&args[2]), args.get(3).map(Path::new))?
         }
@@ -148,6 +149,7 @@ fn main() -> Result<()> {
             }
         }
         Some("raw") => {
+            let api = HidApi::new()?;
             let bytes: Vec<u8> = args[1..]
                 .iter()
                 .map(|b| u8::from_str_radix(b, 16))
@@ -180,7 +182,7 @@ fn main() -> Result<()> {
         }
         _ => {
             if !args.is_empty() {
-                bail!("usage: probe [list | raw <hex> | devices | default <id> | install-apo <dll> | uninstall-apo | install-eq <dll> | uninstall-eq | mic <0|1> <pct> | eq <0|1> [curve.txt] | flat | capture <dir> [game] [chat] [direct] | analyze <dir> | fold <dir> | fold-analyze <dir> | read | kit-dll <dll> <dir> [curve.txt] | ab <music> <curve.txt> [preamp dB]]");
+                bail!("usage: probe [list | raw <hex> | devices | default <id> | install-apo <dll> | uninstall-apo | install-eq <dll> | uninstall-eq | mic <0|1> <pct> | eq <0|1> [curve.txt] | flat | capture <dir> [game] [chat] [direct] | analyze <dir> | fold <dir> | fold-analyze <dir> | read | kit-dll <dll> [dir [curve.txt]] | ab <music> <curve.txt> [preamp dB]]");
             }
             let h = arctis::Headset::open()?;
             println!("{:#?}", h.status()?);

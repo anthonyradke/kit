@@ -82,12 +82,17 @@ GG and Sonar reinstalled, kit's effects removed, `headset-probe capture` and `he
 
 ```sh
 cargo build -p kit-apo --release
+cargo run -p headset-probe -- kit-dll target/release/kit_apo.dll       # check the DLL against kit's EQ processor
 cargo run -p headset-probe -- capture out game chat direct      # Sonar running, kit closed; the headset is muted meanwhile
 cargo run -p headset-probe -- kit-dll target/release/kit_apo.dll out   # kit's DLL offline, compared in out/report.txt
 cargo run -p headset-probe -- ab music.mp3 curve.txt            # blind ABX by ear: Sonar Game against kit in software
 cargo run -p headset-probe -- fold out                           # each of the Game device's 7.1 channels into the headset
 cargo run -p headset-probe -- read                               # the headset's EQ slots and settings, read only
 ```
+
+`kit-dll` uses temporary registry settings private to the probe process. It works without installing
+the effect and leaves the active Windows EQ settings unchanged. With an output directory it runs the
+full sweep, pink noise and level tests. Without one it checks a short stereo signal and writes no takes.
 
 `ab` lines the two paths up first, with the headset muted. It matches their level within 0.1 dB and their timing to
 the sample, then lets you switch A, B and X while the music plays, and reports a p-value. A curve file is Equalizer

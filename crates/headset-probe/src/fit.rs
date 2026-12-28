@@ -1,7 +1,7 @@
 //! Fitting a biquad curve to a measured response (Nelder-Mead on the dB
 //! error over the log grid, 20 Hz to 20 kHz).
 
-use kit_eq::Curve;
+use kit_eq::{Curve, ResponseGrid};
 
 use crate::model::RATE;
 
@@ -13,57 +13,70 @@ pub struct Fit {
 
 /// Error of `curve` run at `rate` against `target` (dB on `grid`): (rms, max abs).
 pub fn error(curve: &Curve, rate: f64, grid: &[f64], target: &[f64]) -> (f64, f64) {
-    let (mut sum, mut max) = (0.0, 0.0f64);
-    for (&f, &t) in grid.iter().zip(target) {
-        let e = curve.response_db(f, rate) - t;
-        sum += e * e;
-        max = max.max(e.abs());
-    }
-    ((sum / grid.len() as f64).sqrt(), max)
+    ResponseGrid::new(rate, grid).error_db(curve, target)
+}
+
+// A reflection, expansion or contraction replaces only the worst point.
+// Insert it after ties to preserve the ordering of a stable sort.
+fn insert_last(pts: &mut [(Vec<f64>, f64)]) {
+    let (last, rest) = pts.split_last().unwrap();
+    let index = rest.partition_point(|p| !p.1.total_cmp(&last.1).is_gt());
+    pts[index..].rotate_right(1);
 }
 
 fn nelder_mead(cost: &dyn Fn(&[f64]) -> f64, x0: &[f64], step: &[f64], iters: usize) -> Vec<f64> {
     let n = x0.len();
-    let mut pts: Vec<Vec<f64>> = vec![x0.to_vec()];
+    let mut pts = vec![(x0.to_vec(), cost(x0))];
     for i in 0..n {
         let mut p = x0.to_vec();
         p[i] += step[i];
-        pts.push(p);
+        let value = cost(&p);
+        pts.push((p, value));
     }
-    let mut vals: Vec<f64> = pts.iter().map(|p| cost(p)).collect();
+    pts.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut centroid = vec![0.0; n];
     for _ in 0..iters {
-        let mut order: Vec<usize> = (0..=n).collect();
-        order.sort_by(|&a, &b| vals[a].total_cmp(&vals[b]));
-        pts = order.iter().map(|&i| pts[i].clone()).collect();
-        vals = order.iter().map(|&i| vals[i]).collect();
-        if (vals[n] - vals[0]).abs() < 1e-12 {
+        if (pts[n].1 - pts[0].1).abs() < 1e-12 {
             break;
         }
-        let centroid: Vec<f64> = (0..n).map(|j| pts[..n].iter().map(|p| p[j]).sum::<f64>() / n as f64).collect();
-        let along = |t: f64| -> Vec<f64> { (0..n).map(|j| centroid[j] + t * (pts[n][j] - centroid[j])).collect() };
-        let r = along(-1.0);
-        let fr = cost(&r);
-        if fr < vals[0] {
-            let e = along(-2.0);
-            let fe = cost(&e);
-            (pts[n], vals[n]) = if fe < fr { (e, fe) } else { (r, fr) };
-        } else if fr < vals[n - 1] {
-            (pts[n], vals[n]) = (r, fr);
-        } else {
-            let c = if fr < vals[n] { along(-0.5) } else { along(0.5) };
-            let fc = cost(&c);
-            if fc < vals[n].min(fr) {
-                (pts[n], vals[n]) = (c, fc);
-            } else {
-                for i in 1..=n {
-                    pts[i] = (0..n).map(|j| pts[0][j] + 0.5 * (pts[i][j] - pts[0][j])).collect();
-                    vals[i] = cost(&pts[i]);
-                }
+        centroid.fill(0.0);
+        for (point, _) in &pts[..n] {
+            for (sum, x) in centroid.iter_mut().zip(point) {
+                *sum += x;
             }
         }
+        for sum in &mut centroid {
+            *sum /= n as f64;
+        }
+        let along = |t: f64| -> Vec<f64> { (0..n).map(|j| centroid[j] + t * (pts[n].0[j] - centroid[j])).collect() };
+        let r = along(-1.0);
+        let fr = cost(&r);
+        if fr < pts[0].1 {
+            let e = along(-2.0);
+            let fe = cost(&e);
+            pts[n] = if fe < fr { (e, fe) } else { (r, fr) };
+        } else if fr < pts[n - 1].1 {
+            pts[n] = (r, fr);
+        } else {
+            let c = if fr < pts[n].1 { along(-0.5) } else { along(0.5) };
+            let fc = cost(&c);
+            if fc < pts[n].1.min(fr) {
+                pts[n] = (c, fc);
+            } else {
+                let (best, rest) = pts.split_first_mut().unwrap();
+                for (point, value) in rest {
+                    for (x, &origin) in point.iter_mut().zip(&best.0) {
+                        *x = origin + 0.5 * (*x - origin);
+                    }
+                    *value = cost(point);
+                }
+                pts.sort_by(|a, b| a.1.total_cmp(&b.1));
+                continue;
+            }
+        }
+        insert_last(&mut pts);
     }
-    let best = (0..=n).min_by(|&a, &b| vals[a].total_cmp(&vals[b])).unwrap();
-    pts[best].clone()
+    pts.swap_remove(0).0
 }
 
 /// Fit every parameter of `start`, run at 48 kHz, to `target`.
@@ -87,7 +100,8 @@ pub fn fit(start: &Curve, grid: &[f64], target: &[f64]) -> Fit {
         }
         c
     };
-    let cost = |p: &[f64]| error(&decode(p), RATE, grid, target).0;
+    let response = ResponseGrid::new(RATE, grid);
+    let cost = |p: &[f64]| response.error_db(&decode(p), target).0;
     let mut p = encode(start);
     // Half a dB for the preamp and each gain, a tenth (in log units) for frequencies and Qs.
     let step: Vec<f64> = (0..p.len()).map(|i| if i == 0 || (i - 1) % 3 == 1 { 0.5 } else { 0.1 }).collect();
@@ -96,6 +110,39 @@ pub fn fit(start: &Curve, grid: &[f64], target: &[f64]) -> Fit {
         p = nelder_mead(&cost, &p, &step, 4000 * p.len());
     }
     let curve = decode(&p);
-    let (rms_db, max_db) = error(&curve, RATE, grid, target);
+    let (rms_db, max_db) = response.error_db(&curve, target);
     Fit { curve, rms_db, max_db }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_the_worst_point_preserves_stable_order() {
+        for cost in [-1.0, 0.0, 0.5, 1.0, 3.0, 4.0] {
+            let mut points: Vec<_> = [0.0_f64, 1.0, 1.0, 3.0, cost].into_iter().enumerate().map(|(i, e)| (vec![i as f64], e)).collect();
+            let mut expected = points.clone();
+            expected.sort_by(|a, b| a.1.total_cmp(&b.1));
+            insert_last(&mut points);
+            assert_eq!(points, expected);
+        }
+    }
+
+    #[test]
+    fn cached_responses_are_identical_at_every_measured_frequency() {
+        let grid = crate::analyze::grid();
+        for rate in [44100.0, RATE, 96000.0] {
+            let cache = ResponseGrid::new(rate, &grid);
+            let mut curve = crate::model::sonar_main();
+            for i in 0..curve.filters.len() {
+                curve.preamp_db = -2.0;
+                curve.filters[i].gain_db -= 3.0;
+                let actual: Vec<_> = cache.response_db(&curve).collect();
+                let expected: Vec<_> = grid.iter().map(|&f| curve.response_db(f, rate)).collect();
+                assert_eq!(actual, expected);
+                assert_eq!(cache.error_db(&curve, &expected), (0.0, 0.0));
+            }
+        }
+    }
 }

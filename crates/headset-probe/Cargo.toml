@@ -12,6 +12,7 @@ anyhow = "1"
 hidapi = "2.6"
 realfft = "3.5"
 kit-apo = { path = "../apo" }
+winreg = "0.55"
 windows-core = "0.61"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
@@ -21,4 +22,5 @@ windows = { version = "0.61", features = [
     "Win32_Media_Multimedia",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
 ] }
