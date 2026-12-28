@@ -203,16 +203,56 @@ mod tests {
             lighting: Some(keys.active.clone()),
             ..Default::default()
         };
-        crate::store::save_if_missing(&mouse_path, &mouse).unwrap();
-        crate::store::save_if_missing(&keys_path, &keys).unwrap();
+        crate::store::persist_ids(&mouse_path, &mouse).unwrap();
+        crate::store::persist_ids(&keys_path, &keys).unwrap();
         // A later app save must leave an existing device file alone.
-        crate::store::save_if_missing(&mouse_path, &mouse::config::Config::default()).unwrap();
+        crate::store::persist_ids(&mouse_path, &mouse::config::Config::default()).unwrap();
         let after = keyboard::config::Config::load(&keys_path);
         assert_eq!(item.mouse, Some(mouse::config::Config::load(&mouse_path).active));
         assert_eq!(item.keys, Some(after.active_profile));
         assert_eq!(item.lighting, Some(after.active));
-        assert!(crate::store::save_if_missing(&keys_path.join("bad.json"), &keys).is_err());
+        assert!(crate::store::persist_ids(&keys_path.join("bad.json"), &keys).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repaired_profile_ids_survive_a_restart_without_touching_healthy_files() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("kit-loadout-{}", mouse::config::new_id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("mouse.json");
+        for original in ["{}", r#"{"profiles":[]}"#, r#"{"profiles":[{}]}"#, r#"{"profiles":[{"id":"bad id"}]}"#, "{broken"] {
+            fs::write(&path, original).unwrap();
+            let first = mouse::config::Config::load(&path);
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            crate::store::persist_ids(&path, &first).unwrap();
+            assert_eq!(first.active, mouse::config::Config::load(&path).active, "{original}");
+        }
+        let backup = fs::read_dir(&dir).unwrap().flatten().find(|e| e.path().extension().is_some_and(|s| s == "bak")).unwrap();
+        assert_eq!(fs::read_to_string(backup.path()).unwrap(), "{broken");
+        let healthy = r#"{"profiles":[{"id":"keep"}],"active":"keep"}"#;
+        fs::write(&path, healthy).unwrap();
+        let mouse = mouse::config::Config::load(&path);
+        crate::store::persist_ids(&path, &mouse).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), healthy);
+
+        let keys = dir.join("keyboard.json");
+        fs::write(&keys, r#"{"presets":[{"name":"Night"}]}"#).unwrap();
+        let before = keyboard::config::Config::load(&keys);
+        crate::store::persist_ids(&keys, &before).unwrap();
+        let after = keyboard::config::Config::load(&keys);
+        assert_eq!(after.active, before.active);
+        assert_eq!(after.active_profile, before.active_profile);
+        assert_eq!(after.presets[0].name, "Night");
+
+        let sound = dir.join("headset.json");
+        let mut eq = headset::config::Config::default();
+        eq.presets[0].id.clear();
+        eq.save(&sound).unwrap();
+        let repaired = headset::config::Config::load(&sound);
+        crate::store::persist_ids(&sound, &repaired).unwrap();
+        assert_eq!(repaired, headset::config::Config::load(&sound));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn example() -> (Loadout, Snapshot) {

@@ -43,6 +43,7 @@ pub fn init(app: &AppHandle, model: Option<Model>) -> tauri::Result<()> {
     if let Some(m) = model {
         if m != config.model {
             config = config.with_model(m);
+            crate::store::generated_ids(&config_path);
         }
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -198,6 +199,7 @@ pub fn set_model(app: &AppHandle, model: Option<Model>) {
             let mut config = shared.core.lock().unwrap();
             if config.model != m {
                 *config = config.with_model(m);
+                crate::store::generated_ids(&shared.config_path);
                 save(&shared, &config);
             }
         }

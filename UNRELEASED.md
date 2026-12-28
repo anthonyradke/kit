@@ -6,7 +6,7 @@ Settings, so keep each line to one short sentence about what changed for the use
 
 - Assign a global shortcut to a loadout to switch several devices at once.
 - Global shortcuts now reserve Ctrl+G for the editor and leave unmodified typing keys available.
-- Loadouts using untouched default profiles still work after restarting kit.
+- Loadouts using untouched or repaired profiles still work after restarting kit.
 - Search for a temporary DPI stage with Ctrl+K and use Page Up or Page Down to move through long lists.
 - Large macro libraries and long recordings open, scroll and edit faster.
 - Press Ctrl+G to jump to a numbered step in a macro with more than 20 steps.

@@ -445,11 +445,22 @@ function editLoadout(item) {
   $("#loadout-name").select();
 }
 
-async function saveLoadouts(loadouts) {
+async function saveLoadouts(loadouts, item) {
   const error = $("#loadout-error");
+  const previous = editing;
   for (const el of picker.querySelectorAll("button")) el.disabled = true;
   try {
-    await saveApp({ loadouts });
+    await saveApp({ loadouts }, async () => {
+      // A new profile can still be waiting on its first device save.
+      const changed = (key) => item?.[key] && item[key] !== previous?.[key];
+      const pending = [];
+      if (changed("mouse")) pending.push(mouseSaver.flush());
+      if (changed("keys") || changed("lighting")) pending.push(flushKeyboard());
+      if (changed("headset")) pending.push(headsetSaver.flush());
+      if (!(await Promise.all(pending)).every(Boolean)) {
+        throw Error("Couldn't save the selected profile or preset. Try again.");
+      }
+    });
     if (error.isConnected) picker.close();
     render();
   } catch (err) {
@@ -479,7 +490,7 @@ Object.assign(handlers, {
     for (const el of picker.querySelectorAll("[data-choice]")) item[el.dataset.choice] = el.value || null;
     if (!sourceKeys().some((key) => item[key])) return error.textContent = "Choose at least one profile or preset.";
     item.keyboard = item.keys || item.lighting ? A.keyboard.model : null;
-    saveLoadouts(editing ? A.loadouts.map((p) => p.id === item.id ? item : p) : [...A.loadouts, item]);
+    saveLoadouts(editing ? A.loadouts.map((p) => p.id === item.id ? item : p) : [...A.loadouts, item], item);
   },
   "remove-loadout"(el) {
     if (!el.classList.contains("confirm")) {

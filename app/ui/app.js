@@ -507,8 +507,10 @@ function importPanel() {
 // Settings and loadouts share app.json. Merge with the last successful
 // write, even if another control changed while that write was in flight.
 let savingApp = null;
-function saveApp(changes) {
+function saveApp(changes, prepare) {
   const save = async () => {
+    // Keep prerequisite device writes inside the queue that Quit waits for.
+    if (prepare) await prepare();
     A = await invoke("app_save", { config: { ...A, ...changes } });
   };
   const write = savingApp ? savingApp.then(save, save) : save();

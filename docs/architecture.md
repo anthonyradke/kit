@@ -10,9 +10,13 @@ on this PC. Choosing “Leave unchanged” skips a device. A reference to a dele
 keyboard blocks the whole switch. `app/src-tauri/src/loadout.rs` validates the selections before asking each worker to
 apply its part. Devices can be asleep when a loadout is selected. The window shows their connection state
 separately. A temporary DPI stage lasts until the profile changes or its stages are edited.
-Saving a loadout writes any missing mouse or keyboard file first, so even the randomly generated
-IDs of untouched defaults survive a restart. Loadout shortcuts register alongside the mouse and
-keyboard shortcuts. The editor checks conflicts before saving. Native registration rejects
+Before saving a loadout, the window waits for pending edits to newly selected profiles and presets.
+If a device file is missing or kit generated IDs while repairing it, kit saves those IDs before
+writing the new references to `app.json`. A failed device write leaves the loadout open for retry.
+Kit keeps a copy of damaged settings and refuses to replace a file it could not back up.
+
+Loadout shortcuts register alongside the mouse and keyboard shortcuts. The editor checks
+conflicts before saving. Native registration rejects
 unmodified typing keys and shortcuts reserved by the window, including those read from a file.
 Applying both keyboard choices uses one configuration write and one state event.
 

@@ -38,6 +38,7 @@ pub enum Model {
 pub struct Config {
     /// Which keyboard the presets were made for; they are reseeded on a change.
     pub model: Model,
+    #[serde(default)]
     pub presets: Vec<Preset>,
     pub active: String,
     /// PRO X TKL: seconds without typing before the lights go off (battery).
@@ -51,6 +52,7 @@ pub struct Config {
     /// NK65: profile switched to on F13 + index (a profile id or `NEXT_PROFILE`).
     pub switch_keys: Vec<Option<String>>,
     /// NK65: every saved keymap. The board holds one at a time, the active one.
+    #[serde(default)]
     pub profiles: Vec<KeyProfile>,
     pub active_profile: String,
     /// NK65: the profile whose keymap is all on the board, "" while a write is
@@ -71,6 +73,7 @@ pub struct Config {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Preset {
+    #[serde(default)]
     pub id: String,
     pub name: String,
     /// NK65: the firmware's effect number. PRO X TKL: the HID++ effect id
@@ -96,6 +99,7 @@ pub struct Preset {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct KeyProfile {
+    #[serde(default)]
     pub id: String,
     pub name: String,
     /// Every keycode, in the board's layer, row, col order.
@@ -259,7 +263,9 @@ impl Config {
 
     pub fn load(path: &Path) -> Self {
         let mut config: Config = crate::store::load(path);
-        config.normalize();
+        if config.normalize() {
+            crate::store::generated_ids(path);
+        }
         config
     }
 
@@ -268,7 +274,9 @@ impl Config {
     }
 
     /// Repair anything the UI or a hand-edited file could get wrong.
-    pub fn normalize(&mut self) {
+    /// Returns true if a profile or preset received a new id.
+    pub fn normalize(&mut self) -> bool {
+        let mut generated = self.presets.is_empty() || self.profiles.is_empty();
         if self.presets.is_empty() {
             let fresh = Config::for_model(self.model);
             self.presets = fresh.presets;
@@ -276,6 +284,7 @@ impl Config {
         for p in &mut self.presets {
             if !crate::store::valid_id(&p.id) {
                 p.id = new_id();
+                generated = true;
             }
             p.speed = p.speed.min(100);
             p.brightness = p.brightness.min(100);
@@ -301,6 +310,7 @@ impl Config {
         for p in &mut self.profiles {
             if !crate::store::valid_id(&p.id) {
                 p.id = new_id();
+                generated = true;
             }
             if p.hotkey.as_deref().is_some_and(str::is_empty) {
                 p.hotkey = None;
@@ -323,6 +333,7 @@ impl Config {
         }
         self.bindings.retain(|b| b.action != Action::Default);
         self.bindings.dedup_by_key(|b| b.usage);
+        generated
     }
 
     pub fn uses_macros(&self) -> bool {

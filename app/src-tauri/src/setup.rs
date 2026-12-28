@@ -36,6 +36,22 @@ pub struct Devices {
 }
 
 impl AppConfig {
+    /// Only newly referenced ids need a device write. A device with unreadable
+    /// settings must not prevent an unrelated app change or loadout removal.
+    fn new_references(&self, before: &Self) -> (bool, bool, bool) {
+        if self.loadouts == before.loadouts {
+            return (false, false, false);
+        }
+        let added = |field: fn(&Loadout) -> Option<&str>| {
+            let known: std::collections::HashSet<_> = before.loadouts.iter().filter_map(field).collect();
+            self.loadouts.iter().filter_map(field).any(|id| !known.contains(id))
+        };
+        let mouse = added(|l| l.mouse.as_deref());
+        let keyboard = added(|l| l.keys.as_deref()) || added(|l| l.lighting.as_deref());
+        let headset = added(|l| l.headset.as_deref());
+        (mouse, keyboard, headset)
+    }
+
     fn devices(&self) -> Devices {
         if !self.setup_done {
             return Devices::default();
@@ -157,17 +173,22 @@ pub fn app_config(app: AppHandle) -> AppConfig {
 #[tauri::command]
 pub fn app_save(app: AppHandle, config: AppConfig) -> Result<AppConfig, String> {
     let config = normalized(config);
-    // Only a loadout needs to persist untouched, randomly generated defaults.
     // Never hold an app settings lock while acquiring a device lock.
-    if config.loadouts.iter().any(|item| item.mouse.is_some()) {
+    let (mouse, keyboard, headset) = config.new_references(&app.state::<Shared>().config.lock().unwrap());
+    if mouse {
         let mouse = app.state::<mouse::state::Shared>();
-        crate::store::save_if_missing(&mouse.config_path, &mouse.core.lock().unwrap().config)
+        crate::store::persist_ids(&mouse.config_path, &mouse.core.lock().unwrap().config)
             .map_err(|e| format!("Mouse settings: {e}"))?;
     }
-    if config.loadouts.iter().any(|item| item.keys.is_some() || item.lighting.is_some()) {
+    if keyboard {
         let keyboard = app.state::<keyboard::state::Shared>();
-        crate::store::save_if_missing(&keyboard.config_path, &*keyboard.core.lock().unwrap())
+        crate::store::persist_ids(&keyboard.config_path, &*keyboard.core.lock().unwrap())
             .map_err(|e| format!("Keyboard settings: {e}"))?;
+    }
+    if headset {
+        let headset = app.state::<headset::state::Shared>();
+        crate::store::persist_ids(&headset.config_path, &*headset.core.lock().unwrap())
+            .map_err(|e| format!("Headset settings: {e}"))?;
     }
     let old = {
         let shared = app.state::<Shared>();
@@ -269,6 +290,24 @@ pub fn processes() -> Vec<(u32, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_new_loadout_targets_need_device_saves() {
+        let mut config = AppConfig::default();
+        config.loadouts.push(Loadout {
+            mouse: Some("a".into()), keys: Some("b".into()), headset: Some("c".into()), ..Default::default()
+        });
+        let before = config.clone();
+        assert_eq!(config.new_references(&AppConfig::default()), (true, true, true));
+        config.hide_taskbar_battery = true;
+        assert_eq!(config.new_references(&before), (false, false, false));
+        config.loadouts[0].hotkey = Some("Ctrl+Alt+KeyM".into());
+        assert_eq!(config.new_references(&before), (false, false, false));
+        config.loadouts[0].lighting = Some("a".into());
+        assert_eq!(config.new_references(&before), (false, true, false));
+        config.loadouts.clear();
+        assert_eq!(config.new_references(&before), (false, false, false));
+    }
 
     #[test]
     fn workers_follow_only_the_completed_device_selection() {

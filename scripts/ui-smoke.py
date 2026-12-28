@@ -108,6 +108,45 @@ def home(page):
     assert page.evaluate("[M.dpiStage, kcfg().activeProfile, preset().id]") == [1, "p2", "h2"]
 
 
+def loadout_writes(page):
+    # A loadout cannot be committed ahead of a new profile. Keep the choice
+    # on a failed save, then make a simultaneous tray quit wait for both files.
+    page.evaluate("""() => {
+      go('home');
+      mcfg().profiles.push({...structuredClone(profile()), id:'pending', name:'Pending profile'});
+      mouseSaver.save(60000);
+      window.writes = [];
+      window.beforeCommand = cmd => {
+        writes.push(cmd);
+        if (cmd === 'mouse_save') throw Error('Disk full');
+      };
+    }""")
+    page.click('[data-act="save-loadout"]')
+    page.fill("#loadout-name", "Waiting for profile")
+    page.select_option('[data-choice="mouse"]', "pending")
+    page.click('[data-act="commit-loadout"]')
+    page.wait_for_function("document.querySelector('#loadout-error')?.textContent.length")
+    assert page.evaluate("""async () => {
+      if (!picker.open || !mouseSaver.unsaved() || writes.includes('app_save') ||
+          $('[data-choice="mouse"]').value !== 'pending' || A.loadouts.some(l => l.mouse === 'pending')) return false;
+      let resume;
+      writes.length = 0;
+      window.beforeCommand = cmd => {
+        if (['mouse_save', 'app_save', 'quit'].includes(cmd)) writes.push(cmd);
+        if (cmd === 'mouse_save') return new Promise(r => { resume = r; });
+      };
+      $('[data-act="commit-loadout"]').click();
+      const quit = deviceEvent('tray-action', 'quit');
+      await new Promise(r => setTimeout(r, 0));
+      if (!resume || writes.join(',') !== 'mouse_save') return false;
+      resume();
+      await quit;
+      delete window.beforeCommand;
+      return writes.join(',') === 'mouse_save,app_save,quit' && !mouseSaver.unsaved()
+        && A.loadouts.some(l => l.mouse === 'pending');
+    }""")
+
+
 def quick_switch(page):
     page.evaluate("go('home')")
     # A global hotkey would otherwise take the editor's jump shortcut away.
@@ -766,6 +805,7 @@ if __name__ == "__main__":
         nk.close()
         custom = window(browser, "fw=kit")
         lighting_preview(custom, True)
+        loadout_writes(custom)
         custom.close()
         tkl = window(browser, "kb=proxtkl&color=black")
         lighting(tkl)

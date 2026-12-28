@@ -67,6 +67,7 @@ pub struct MicSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Preset {
+    #[serde(default)]
     pub id: String,
     pub name: String,
     /// Always `arctis::BANDS` long.
@@ -401,8 +402,12 @@ pub fn new_id() -> String {
 impl Config {
     pub fn load(path: &Path) -> Self {
         let mut config: Config = crate::store::load(path);
-        config.normalize();
-        if config.upgrade_presets() {
+        let generated = config.normalize();
+        let upgraded = config.upgrade_presets();
+        if generated || upgraded {
+            crate::store::generated_ids(path);
+        }
+        if upgraded {
             let _ = config.save(path);
         }
         config
@@ -466,7 +471,9 @@ impl Config {
     }
 
     /// Repair anything the UI or a hand-edited file could get wrong.
-    pub fn normalize(&mut self) {
+    /// Returns true if a preset received a new id. The built-in ids are stable.
+    pub fn normalize(&mut self) -> bool {
+        let mut generated = false;
         if self.presets.is_empty() {
             self.presets = seed_presets();
         }
@@ -476,6 +483,7 @@ impl Config {
         for p in &mut self.presets {
             if !crate::store::valid_id(&p.id) {
                 p.id = new_id();
+                generated = true;
             }
             p.tone.bass += old_bass;
             p.normalize_eq();
@@ -488,6 +496,7 @@ impl Config {
         h.mic_volume = h.mic_volume.min(arctis::MIC_VOLUME_MAX);
         h.mic_led = h.mic_led.min(3);
         self.mic.strength = self.mic.strength.min(100);
+        generated
     }
 
     pub fn active_preset(&self) -> &Preset {

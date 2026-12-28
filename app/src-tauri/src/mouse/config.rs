@@ -16,6 +16,7 @@ pub const RATES: [u16; 4] = [125, 250, 500, 1000];
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
     pub active: String,
+    #[serde(default)]
     pub profiles: Vec<Profile>,
     pub macros: Vec<Macro>,
     pub settings: Settings,
@@ -30,6 +31,8 @@ pub struct Settings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Profile {
+    // Leave a missing id empty until load can track the repair.
+    #[serde(default)]
     pub id: String,
     pub name: String,
     pub dpi_stages: Vec<u16>,
@@ -223,7 +226,9 @@ pub fn clamp_dpi(dpi: u16) -> u16 {
 impl Config {
     pub fn load(path: &Path) -> Self {
         let mut config: Config = crate::store::load(path);
-        config.normalize();
+        if config.normalize() {
+            crate::store::generated_ids(path);
+        }
         config
     }
 
@@ -232,7 +237,9 @@ impl Config {
     }
 
     /// Repair anything the UI or a hand-edited file could get wrong.
-    pub fn normalize(&mut self) {
+    /// Returns true if a profile received a new id.
+    pub fn normalize(&mut self) -> bool {
+        let mut generated = self.profiles.is_empty();
         if self.profiles.is_empty() {
             self.profiles.push(Profile::default());
         }
@@ -241,6 +248,7 @@ impl Config {
         for p in &mut self.profiles {
             if !crate::store::valid_id(&p.id) {
                 p.id = new_id();
+                generated = true;
             }
             profile_ids.insert(p.id.as_str());
             p.dpi_stages.truncate(MAX_STAGES);
@@ -286,6 +294,7 @@ impl Config {
         if !profile_ids.contains(self.active.as_str()) {
             self.active = self.profiles[0].id.clone();
         }
+        generated
     }
 
     /// Add the profiles and macros of `other` that this config lacks, without

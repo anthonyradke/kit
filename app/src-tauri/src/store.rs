@@ -6,17 +6,26 @@
 //! rest of the session so the defaults kit falls back to never overwrite it.
 //! Either way the problem is kept for the window and the diagnostics file.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 static PROBLEMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static PROTECTED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+enum Recovery {
+    // Defaults or repairs generated ids that haven't been written yet.
+    Unsaved,
+    // The original could not be copied. Never replace it this session.
+    Protected,
+}
+
+static RECOVERY: LazyLock<Mutex<HashMap<PathBuf, Recovery>>> = LazyLock::new(Default::default);
 
 /// Editor saves preserve tray selections. A replacement import brings its
 /// own selection, and an additive import keeps the current configuration.
@@ -27,10 +36,15 @@ pub enum Update {
     Replace,
 }
 
-/// Called under the device's settings lock before app.json can refer to a
-/// generated profile id. An untouched device might not yet have a file.
-pub fn save_if_missing(path: &Path, config: &impl Serialize) -> std::io::Result<()> {
-    if !path.try_exists()? {
+pub fn generated_ids(path: &Path) {
+    RECOVERY.lock().unwrap().entry(path.to_owned()).or_insert(Recovery::Unsaved);
+}
+
+/// Under the device lock, before a loadout first refers to the selection.
+/// A file can exist yet still lack an id generated while loading it.
+pub fn persist_ids(path: &Path, config: &impl Serialize) -> std::io::Result<()> {
+    let unsaved = RECOVERY.lock().unwrap().contains_key(path);
+    if unsaved || !path.try_exists()? {
         save(path, config)?;
     }
     Ok(())
@@ -89,6 +103,19 @@ fn set_aside(path: &Path) -> Option<String> {
     None
 }
 
+fn recover(path: &Path, problem: String) {
+    match set_aside(path) {
+        Some(copy) => {
+            generated_ids(path);
+            report(format!("{problem}, so kit started with defaults. The old file is kept as {copy}."));
+        }
+        None => {
+            RECOVERY.lock().unwrap().insert(path.to_owned(), Recovery::Protected);
+            report(format!("{problem}. kit is using defaults and won't save over the file until it restarts."));
+        }
+    }
+}
+
 /// The settings in `path`, or `T::default()` when there are none yet or they
 /// can't be used.
 pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
@@ -104,13 +131,7 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
             }
             Err(e) => {
                 let name = file_name(path);
-                match set_aside(path) {
-                    Some(copy) => report(format!("{name} couldn't be read ({e}), so kit started with defaults. The old file is kept as {copy}.")),
-                    None => {
-                        PROTECTED.lock().unwrap().get_or_insert_with(HashSet::new).insert(path.to_owned());
-                        report(format!("{name} couldn't be read ({e}). kit is using defaults and won't save over the file until it restarts."));
-                    }
-                }
+                recover(path, format!("{name} couldn't be read ({e})"));
                 return T::default();
             }
         }
@@ -119,13 +140,7 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
         Ok(value) => value,
         Err(e) => {
             let name = file_name(path);
-            match set_aside(path) {
-                Some(copy) => report(format!("{name} wasn't valid ({e}), so kit started with defaults. The old file is kept as {copy}.")),
-                None => {
-                    PROTECTED.lock().unwrap().get_or_insert_with(HashSet::new).insert(path.to_owned());
-                    report(format!("{name} wasn't valid ({e}). kit is using defaults and won't save over the file until it restarts."));
-                }
-            }
+            recover(path, format!("{name} wasn't valid ({e})"));
             T::default()
         }
     }
@@ -134,7 +149,7 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
 /// Write `value` to `path` so that a crash or power cut leaves either the old
 /// file or the new one, never half of one.
 pub fn save<T: Serialize + ?Sized>(path: &Path, value: &T) -> std::io::Result<()> {
-    if PROTECTED.lock().unwrap().as_ref().is_some_and(|p| p.contains(path)) {
+    if matches!(RECOVERY.lock().unwrap().get(path), Some(Recovery::Protected)) {
         return Err(std::io::Error::other(format!("{} is kept as it is until kit restarts", file_name(path))));
     }
     if let Some(dir) = path.parent() {
@@ -146,7 +161,9 @@ pub fn save<T: Serialize + ?Sized>(path: &Path, value: &T) -> std::io::Result<()
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(tmp, path)
+    std::fs::rename(tmp, path)?;
+    RECOVERY.lock().unwrap().remove(path);
+    Ok(())
 }
 
 /// Whether `id` is safe to use as a profile, macro or preset id: it ends up
@@ -181,6 +198,29 @@ mod tests {
         std::fs::write(&path, "\u{feff}{\"x\":2}").unwrap();
         assert_eq!(read_text(&path).unwrap(), "{\"x\":2}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_repair_can_retry_but_never_bypasses_file_protection() {
+        let dir = std::env::temp_dir().join(format!("kit-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("device.json");
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&path, "[]").unwrap();
+        generated_ids(&path);
+        std::fs::create_dir(&temp).unwrap();
+        assert!(persist_ids(&path, &[1]).is_err());
+        std::fs::remove_dir(temp).unwrap();
+        persist_ids(&path, &[1]).unwrap();
+        persist_ids(&path, &[2]).unwrap();
+        assert_eq!(load::<Vec<u32>>(&path), [1]);
+        RECOVERY.lock().unwrap().insert(path.clone(), Recovery::Protected);
+        generated_ids(&path);
+        assert!(persist_ids(&path, &[3]).is_err());
+        assert!(save(&path, &[4]).is_err());
+        assert_eq!(load::<Vec<u32>>(&path), [1]);
+        RECOVERY.lock().unwrap().remove(&path);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
