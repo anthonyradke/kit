@@ -72,6 +72,10 @@ thresholds. See the [0.11.0 comparison](performance.md) for workloads, results a
 
 ## Releases
 
+Before running `scripts/release.sh`, sign in with `gh auth login` and wait for the push checks on
+`main` to pass. The script verifies that the local commit matches `origin/main` and passed CI before
+it changes any version files.
+
 Releases are built by GitHub Actions (`.github/workflows/release.yml`). `scripts/release.sh X.Y.Z` takes the list in
-`UNRELEASED.md` as the release notes, bumps the version, tags and pushes; CI builds, signs and publishes the
+`UNRELEASED.md` as the release notes, bumps the version, tags and pushes. CI builds, signs and publishes the
 installer, and the in-app updater shows the notes.

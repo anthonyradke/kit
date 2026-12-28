@@ -5,22 +5,30 @@
 # commits, tags and pushes main and the tag together. CI then builds and publishes the release.
 set -e
 cd "$(dirname "$0")/.."
-v=${1:?usage: scripts/release.sh X.Y.Z}
-notes=$(sed -n '/^- /,$p' UNRELEASED.md)
-[ -n "$notes" ] || { echo "UNRELEASED.md has no changes listed"; exit 1; }
-[ -z "$(git status --porcelain)" ] || { echo "commit or stash your changes first"; exit 1; }
-[ "$(git rev-parse --abbrev-ref HEAD)" = main ] || { echo "release from main"; exit 1; }
-git fetch -q origin main
-[ -z "$(git rev-list HEAD..origin/main)" ] || { echo "main is behind origin/main; pull first"; exit 1; }
-git rev-parse -q --verify "refs/tags/v$v" >/dev/null && { echo "v$v already exists"; exit 1; }
-git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null && { echo "v$v already exists on origin"; exit 1; }
+fail() {
+    echo "$*" >&2
+    exit 1
+}
 
-# Stop before anything is tagged if this commit doesn't build for Windows or failed on GitHub.
-# CI only builds the APO and the app on Windows, so without this a compile error only shows up
-# after the tag is pushed (as 0.9.0 did).
-if [ "$(gh run list --workflow check.yml --commit "$(git rev-parse HEAD)" --json conclusion -q '.[0].conclusion' 2>/dev/null)" = failure ]; then
-    echo "the check workflow failed on this commit; fix it first"; exit 1
-fi
+v=${1:?usage: scripts/release.sh X.Y.Z}
+printf '%s\n' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail "expected a version like 1.2.3"
+notes=$(sed -n '/^- /,$p' UNRELEASED.md)
+[ -n "$notes" ] || fail "UNRELEASED.md has no changes listed"
+[ -z "$(git status --porcelain)" ] || fail "commit or stash your changes first"
+[ "$(git symbolic-ref -q --short HEAD)" = main ] || fail "release from main"
+start=$(git rev-parse HEAD)
+git fetch -q origin main
+[ "$start" = "$(git rev-parse origin/main)" ] || fail "main differs from origin/main, pull or push first"
+git rev-parse -q --verify "refs/tags/v$v" >/dev/null && fail "v$v already exists"
+remote_tag=$(git ls-remote --tags origin "refs/tags/v$v") || fail "could not check remote tags"
+[ -z "$remote_tag" ] || fail "v$v already exists on GitHub"
+
+# A tag can overtake a running check. Require a passing push on this exact main commit.
+ci=$(gh run list --workflow check.yml --branch main --event push --commit "$start" --limit 1 \
+    --json status,conclusion --jq '.[0] | if .status == "completed" then .conclusion else .status // "missing" end') ||
+    fail "could not verify CI on GitHub, check your gh login and connection"
+[ "$ci" = success ] || fail "CI for $start is ${ci:-missing}. Wait for a successful main run before releasing."
+
 export XWIN_ACCEPT_LICENSE=1
 if [ ! -f target/release/kit_apo.dll ]; then
     # tauri-build needs the DLL it bundles to exist.
@@ -29,6 +37,9 @@ if [ ! -f target/release/kit_apo.dll ]; then
     cp target/x86_64-pc-windows-msvc/release/kit_apo.dll target/release/
 fi
 cargo xwin check -q --locked --target x86_64-pc-windows-msvc --workspace --all-targets || { echo "kit doesn't build for Windows; nothing was changed"; exit 1; }
+
+[ -z "$(git status --porcelain)" ] && [ "$(git rev-parse HEAD)" = "$start" ] ||
+    fail "the checkout changed during the checks, nothing was released"
 
 files="UNRELEASED.md Cargo.lock app/src-tauri/Cargo.toml app/src-tauri/tauri.conf.json"
 undo() {
