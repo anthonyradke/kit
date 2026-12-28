@@ -10,7 +10,7 @@ cargo build -p kit && target\debug\kit.exe  # run the app (debug)
 cd app/src-tauri && cargo tauri build       # release exe + installer (needs the updater signing key)
 cargo test                                  # unit tests (VIA codes and macros, EQ and lighting config, denoise)
 cargo clippy --workspace --all-targets      # lints; kept free of warnings
-cargo audit                                 # known vulnerabilities in dependencies (exceptions: .cargo/audit.toml)
+python scripts/audit.py                     # dependency advisories (requires cargo-audit)
 cargo run -p mouse-probe                    # mouse hardware test: device info
 cargo run -p mouse-probe -- dpi 800         # set DPI directly
 cargo run -p mouse-probe -- keyboard        # Logitech keyboard: features, lighting zones and effects
@@ -20,6 +20,11 @@ cargo run -p headset-probe -- kit-dll target/release/kit_apo.dll       # check t
 cargo run -p headset-probe -- capture out game direct   # measure Sonar's Game path (see docs/sonar-eq.md)
 cargo run -p headset-probe -- kit-dll target/release/kit_apo.dll out   # kit's EQ DLL, offline, against that
 ```
+
+The [audit script](../scripts/audit.py) checks the whole lockfile. It skips the Linux single-instance
+plugin's [D-Bus advisory](https://rustsec.org/advisories/RUSTSEC-2026-0724.html) only when Cargo
+confirms `zbus` is absent from the Windows build with all features enabled. Run `cargo audit` directly
+to include that advisory. The separate model parser exception is documented in `.cargo/audit.toml`.
 
 The short `kit-dll` check runs synthetic stereo samples through the release DLL's COM interface
 and compares every sample with the reference processor. Both `kit-dll` modes use a private,

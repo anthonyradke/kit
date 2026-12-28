@@ -58,8 +58,8 @@ jobs:
 
   audit:
     # Checks Cargo.lock against the RustSec advisory database. Vulnerabilities fail the run;
-    # unmaintained, unsound and yanked crates are only listed. Exceptions, each with its reason,
-    # go in .cargo/audit.toml.
+    # unmaintained, unsound and yanked crates are only listed. The Windows dependency graph
+    # determines the zbus exception. Other exceptions are documented in .cargo/audit.toml.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -69,4 +69,4 @@ jobs:
         with:
           tool: cargo-audit
       - name: Dependency advisories
-        run: cargo audit
+        run: python3 scripts/audit.py
