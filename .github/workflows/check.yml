@@ -40,6 +40,22 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: Check the release EQ DLL offline
+        run: cargo run --locked -p headset-probe -- kit-dll target/release/kit_apo.dll
+
+  window:
+    # Exercise the shipped UI with mock devices, independently of the Rust build.
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Playwright for the installed Edge browser
+        run: 'python -m pip install --disable-pip-version-check --only-binary=:all: playwright==1.66.1'
+      - name: Test the window
+        run: python -X utf8 -B scripts/ui-smoke.py
+
   audit:
     # Checks Cargo.lock against the RustSec advisory database. Vulnerabilities fail the run;
     # unmaintained, unsound and yanked crates are only listed. Exceptions, each with its reason,
